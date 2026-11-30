@@ -96,11 +96,11 @@ Nunca asumir que una base de datos vacía representa correctamente una instalaci
 
 El objetivo vigente del workflow es:
 
-- 400 tests esperados.
+- 419 tests esperados.
 - 0 tests fallidos.
 - 0 tests omitidos.
 
-El valor `EXPECTED_TESTS` del workflow debe permanecer en 400 mientras no exista una autorización expresa para modificar el alcance de la suite.
+El valor `EXPECTED_TESTS` del workflow debe permanecer en 419 mientras no exista una autorización expresa para modificar el alcance de la suite. El recuento anterior era 400; las 19 pruebas nuevas cubren el volumen objetivo/secundario de la gráfica de Progreso y su escala compartida.
 
 Un cambio en el número de tests solo está permitido cuando se han añadido o eliminado pruebas justificadamente, con autorización y actualización coherente del control de calidad.
 

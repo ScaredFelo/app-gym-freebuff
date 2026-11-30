@@ -1,0 +1,253 @@
+import Foundation
+import CoreGraphics
+
+// MARK: - Volumen de un grupo muscular
+
+/// Series completadas de un grupo muscular separadas por el papel que juega el
+/// músculo en el ejercicio. Una serie secundaria cuenta como una serie completa
+/// en su categoría: no hay ponderación de 0,5.
+struct MuscleSetVolume: Equatable {
+    var primarySets: Int = 0
+    var secondarySets: Int = 0
+
+    /// Longitud real de la barra: series objetivo + series secundarias.
+    var totalSets: Int {
+        return max(0, primarySets) + max(0, secondarySets)
+    }
+
+    static let zero: MuscleSetVolume = MuscleSetVolume()
+}
+
+// MARK: - Resumen semanal
+
+/// Foto de la semana analizada: series por grupo muscular y minutos de cardio.
+/// El cardio se mide en minutos y nunca suma series.
+struct WeeklyMuscleVolumeSummary: Equatable {
+    var sets: [MuscleGroup: MuscleSetVolume] = [:]
+    var cardioMinutes: Int = 0
+
+    func volume(for group: MuscleGroup) -> MuscleSetVolume {
+        return sets[group] ?? .zero
+    }
+
+    /// Escala compartida de las barras: el mayor volumen combinado (objetivo +
+    /// secundarias) de los grupos mostrados. Cero cuando la semana no tiene
+    /// ninguna serie completada. El cardio queda fuera porque se mide en
+    /// minutos, no en series.
+    var maxTotalSets: Int {
+        var maximum: Int = 0
+        for (group, volume) in sets where group != .cardio {
+            maximum = max(maximum, volume.totalSets)
+        }
+        return maximum
+    }
+}
+
+// MARK: - Cálculo
+
+/// Cálculo puro del volumen semanal que alimenta la gráfica de Progreso.
+///
+/// Reutiliza la fuente de verdad de la app para decidir qué músculos son
+/// objetivo y cuáles secundarios (`ExerciseKnowledgeService`) y cuenta cada
+/// serie completada una sola vez por músculo y categoría. No consulta ni
+/// modifica SwiftData: recibe las sesiones ya cargadas por la vista.
+enum WeeklyMuscleVolumeService {
+
+    /// Ventana móvil de la gráfica: los últimos 7 días, igual que antes.
+    static let window: TimeInterval = 7.0 * 86400.0
+
+    static func summary(
+        sessions: [WorkoutSession],
+        referenceDate: Date = Date()
+    ) -> WeeklyMuscleVolumeSummary {
+        let windowStart: Date = referenceDate.addingTimeInterval(-window)
+        var summary: WeeklyMuscleVolumeSummary = WeeklyMuscleVolumeSummary()
+        // El perfil biomecánico de un ejercicio no cambia dentro del recorrido:
+        // se resuelve una vez por ejercicio en lugar de una vez por serie.
+        var resolvedCache: [UUID: ResolvedExerciseInfo] = [:]
+
+        for session in sessions {
+            guard let endDate: Date = session.endDate else { continue }
+            guard endDate >= windowStart && endDate <= referenceDate else { continue }
+
+            // Minutos de cardio de los bloques cronometrados de la sesión.
+            var loggedCardioMinutes: Int = 0
+            // Series de fuerza completadas: una sesión con carga no puede
+            // aportar su duración completa como minutos de cardio.
+            var completedStrengthSets: Int = 0
+
+            for log in session.setsCompleted {
+                guard log.isCompleted else { continue }
+                guard let exercise: Exercise = log.exercise else { continue }
+
+                let info: ResolvedExerciseInfo
+                if let cached: ResolvedExerciseInfo = resolvedCache[exercise.id] {
+                    info = cached
+                } else {
+                    let resolved: ResolvedExerciseInfo = ExerciseKnowledgeService.resolvedInfo(for: exercise)
+                    resolvedCache[exercise.id] = resolved
+                    info = resolved
+                }
+
+                // El cardio no se mide en series: se suman los minutos
+                // registrados por el cronómetro de cada bloque.
+                if exercise.trackingMode == .minutes || info.primaryMuscles.contains(.cardio) {
+                    loggedCardioMinutes += max(0, log.reps)
+                    continue
+                }
+
+                completedStrengthSets += 1
+
+                // Una serie suma una unidad por músculo y categoría. El rol
+                // principal manda: un músculo que aparezca en las dos listas
+                // nunca se cuenta como objetivo y secundario a la vez.
+                var countedPrimary: Set<MuscleGroup> = []
+                for muscle in info.primaryMuscles {
+                    guard countedPrimary.insert(muscle).inserted else { continue }
+                    summary.sets[muscle, default: MuscleSetVolume()].primarySets += 1
+                }
+
+                var countedSecondary: Set<MuscleGroup> = []
+                for muscle in info.secondaryMuscles {
+                    guard !info.primaryMuscles.contains(muscle) else { continue }
+                    guard countedSecondary.insert(muscle).inserted else { continue }
+                    summary.sets[muscle, default: MuscleSetVolume()].secondarySets += 1
+                }
+            }
+
+            // La pantalla de cardio guarda la sesión como un único bloque de
+            // tiempo, sin series ni ejercicios asociados: sus minutos salen de
+            // la duración del cronómetro.
+            if loggedCardioMinutes > 0 {
+                summary.cardioMinutes += loggedCardioMinutes
+            } else if completedStrengthSets == 0 && session.isCardioSession {
+                let duration: TimeInterval = max(0.0, endDate.timeIntervalSince(session.startDate))
+                summary.cardioMinutes += max(0, Int((duration / 60.0).rounded()))
+            }
+        }
+
+        return summary
+    }
+}
+
+// MARK: - Geometría de la barra
+
+/// Anchuras de los dos segmentos de una fila, medidas con la misma escala.
+///
+/// `volumenTotal = objetivo + secundarias` y
+/// `maxVolumen = el mayor volumen combinado de la semana`, así que cada
+/// segmento es proporcional a su propio número sobre esa única referencia.
+struct WeeklyMuscleVolumeBarWidths: Equatable {
+    let primary: CGFloat
+    let secondary: CGFloat
+
+    var total: CGFloat {
+        return primary + secondary
+    }
+
+    static let zero: WeeklyMuscleVolumeBarWidths = WeeklyMuscleVolumeBarWidths(primary: 0.0, secondary: 0.0)
+
+    static func widths(
+        available: CGFloat,
+        primarySets: Int,
+        secondarySets: Int,
+        maxTotalSets: Int
+    ) -> WeeklyMuscleVolumeBarWidths {
+        guard available.isFinite else { return .zero }
+        let usable: CGFloat = max(available, 0.0)
+        // Sin escala no hay proporción posible: la pista queda vacía y nunca se
+        // divide por cero.
+        guard usable > 0.0, maxTotalSets > 0 else { return .zero }
+
+        let scale: CGFloat = CGFloat(maxTotalSets)
+        let primaryWidth: CGFloat = min(usable, usable * CGFloat(max(primarySets, 0)) / scale)
+        let secondaryWidth: CGFloat = min(usable - primaryWidth, usable * CGFloat(max(secondarySets, 0)) / scale)
+
+        return WeeklyMuscleVolumeBarWidths(
+            primary: max(primaryWidth, 0.0),
+            secondary: max(secondaryWidth, 0.0)
+        )
+    }
+}
+
+// MARK: - Posición de los números
+
+/// Posición de cada número dentro de la fila. `inside` indica que el número va
+/// dentro de su segmento (texto oscuro sobre el color). Cuando el segmento es
+/// demasiado estrecho el número se dibuja justo a su lado, sobre la pista, sin
+/// tocar la geometría de la barra.
+struct WeeklyMuscleVolumeLabelPlacement: Equatable {
+    var primaryOffset: CGFloat?
+    var primaryInside: Bool = false
+    var secondaryOffset: CGFloat?
+    var secondaryInside: Bool = false
+
+    static let empty: WeeklyMuscleVolumeLabelPlacement = WeeklyMuscleVolumeLabelPlacement()
+}
+
+/// Coloca los números de una fila sin alterar la proporcionalidad: un segmento
+/// pequeño conserva su anchura real y su número se saca al lado.
+enum WeeklyMuscleVolumeLabelLayout {
+
+    /// Anchura media de un dígito en la fuente monoespaciada de la fila.
+    static let glyphWidth: CGFloat = 6.6
+    /// Relleno horizontal del número (dentro del segmento o en su etiqueta).
+    static let horizontalPadding: CGFloat = 6.0
+    /// Separación mínima entre el borde del segmento y un número exterior.
+    static let gap: CGFloat = 4.0
+    /// Margen interior del número cuando va dentro de su segmento.
+    static let inset: CGFloat = 6.0
+
+    static func labelWidth(for value: Int, unitSuffix: String = "") -> CGFloat {
+        let text: String = "\(max(value, 0))\(unitSuffix)"
+        return CGFloat(text.count) * glyphWidth + horizontalPadding
+    }
+
+    static func placement(
+        available: CGFloat,
+        widths: WeeklyMuscleVolumeBarWidths,
+        primaryValue: Int,
+        secondaryValue: Int,
+        primaryUnitSuffix: String = ""
+    ) -> WeeklyMuscleVolumeLabelPlacement {
+        guard available.isFinite else { return .empty }
+        let usable: CGFloat = max(available, 0.0)
+        guard usable > 0.0, widths.total > 0.0 else { return .empty }
+
+        var placement: WeeklyMuscleVolumeLabelPlacement = .empty
+
+        if primaryValue > 0 {
+            let width: CGFloat = labelWidth(for: primaryValue, unitSuffix: primaryUnitSuffix)
+            let fitsInside: Bool = widths.primary >= width + inset
+            let offset: CGFloat = fitsInside ? inset : widths.primary + gap
+            placement.primaryOffset = clamp(offset, labelWidth: width, available: usable)
+            placement.primaryInside = fitsInside
+        }
+
+        if secondaryValue > 0 {
+            let width: CGFloat = labelWidth(for: secondaryValue)
+            let fitsInside: Bool = widths.secondary >= width + inset
+            var offset: CGFloat = fitsInside ? widths.primary + inset : widths.total + gap
+
+            // Un número objetivo que no cabe en su segmento ocupa el hueco
+            // justo después del amarillo: el azul no puede dibujarse encima.
+            if let primaryOffset: CGFloat = placement.primaryOffset, !placement.primaryInside {
+                let primaryWidth: CGFloat = labelWidth(for: primaryValue, unitSuffix: primaryUnitSuffix)
+                offset = max(offset, primaryOffset + primaryWidth + gap)
+            }
+
+            let clampedOffset: CGFloat = clamp(offset, labelWidth: width, available: usable)
+            let segmentEnd: CGFloat = widths.primary + widths.secondary
+            placement.secondaryOffset = clampedOffset
+            placement.secondaryInside = fitsInside && clampedOffset + width <= segmentEnd + 0.5
+        }
+
+        return placement
+    }
+
+    /// Mantiene el número dentro de la pista disponible sin tocar las anchuras.
+    private static func clamp(_ offset: CGFloat, labelWidth: CGFloat, available: CGFloat) -> CGFloat {
+        let limit: CGFloat = max(available - labelWidth, 0.0)
+        return min(max(offset, 0.0), limit)
+    }
+}

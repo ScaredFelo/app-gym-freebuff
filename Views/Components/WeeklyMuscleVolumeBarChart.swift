@@ -3,8 +3,10 @@ import SwiftUI
 // MARK: - Gráfica horizontal de volumen semanal
 
 /// Barras horizontales de series completadas por grupo muscular en los
-/// últimos 7 días. Sustituye la gráfica de columnas anterior manteniendo la
-/// estética táctica: barras finas, esquinas biseladas y contador monospaciado.
+/// últimos 7 días. Cada barra se divide en dos segmentos medidos con la misma
+/// escala: amarillo para las series objetivo y azul para las secundarias.
+/// Mantiene la estética táctica: barras finas, esquinas biseladas y contador
+/// monospaciado.
 struct WeeklyMuscleVolumeBarChart: View {
     let sessions: [WorkoutSession]
 
@@ -41,82 +43,33 @@ struct WeeklyMuscleVolumeBarChart: View {
 
     // MARK: Cálculo
 
-    /// Suma las series completadas de los últimos 7 días por grupo muscular
-    /// principal y los minutos de cardio por separado. Devuelve siempre todos
-    /// los grupos, incluidos los que van a 0.
+    /// Compone una fila por grupo muscular con las series objetivo y
+    /// secundarias de la semana, y otra para los minutos de cardio. Devuelve
+    /// siempre todos los grupos, incluidos los que van a 0.
     private func computeItems() -> [WeeklyMuscleVolumeItem] {
-        let now: Date = Date()
-        let windowStart: Date = now.addingTimeInterval(-7.0 * 86400.0)
-
-        var totals: [MuscleGroup: Int] = [:]
-        var cardioMinutes: Int = 0
-        for group in MuscleGroup.allCases {
-            totals[group] = 0
-        }
-
-        for session in sessions {
-            guard let endDate: Date = session.endDate else { continue }
-            guard endDate >= windowStart && endDate <= now else { continue }
-
-            // Minutos de cardio registrados en los bloques cronometrados de la
-            // sesión (máquina de cardio dentro de una rutina).
-            var loggedCardioMinutes: Int = 0
-            // Series de fuerza completadas: una sesión con carga no puede
-            // aportar su duración completa como minutos de cardio.
-            var completedStrengthSets: Int = 0
-
-            for log in session.setsCompleted {
-                guard log.isCompleted else { continue }
-                guard let exercise: Exercise = log.exercise else { continue }
-
-                let groups: [MuscleGroup] = exercise.primaryMuscles.isEmpty
-                    ? [exercise.muscleGroup]
-                    : exercise.primaryMuscles
-
-                // El cardio no se mide en series: se suman los minutos
-                // registrados por el cronómetro de cada bloque.
-                if exercise.trackingMode == .minutes || groups.contains(.cardio) {
-                    loggedCardioMinutes += max(0, log.reps)
-                    continue
-                }
-
-                completedStrengthSets += 1
-                for group in groups {
-                    totals[group, default: 0] += 1
-                }
-            }
-
-            // La pantalla de cardio guarda la sesión como un único bloque de
-            // tiempo, sin series ni ejercicios asociados: sus minutos salen de
-            // la duración del cronómetro.
-            if loggedCardioMinutes > 0 {
-                cardioMinutes += loggedCardioMinutes
-            } else if completedStrengthSets == 0 && session.isCardioSession {
-                let duration: TimeInterval = max(0.0, endDate.timeIntervalSince(session.startDate))
-                cardioMinutes += max(0, Int((duration / 60.0).rounded()))
-            }
-        }
-
-        // Las series se comparan con su propio máximo; el cardio, con la
-        // referencia semanal fija, para que sumar minutos siempre se note.
-        let setsScale: Int = max(12, totals.values.max() ?? 0)
-        let minutesScale: Int = max(Self.cardioReferenceMinutes, cardioMinutes)
+        let summary: WeeklyMuscleVolumeSummary = WeeklyMuscleVolumeService.summary(sessions: sessions)
+        // Las series comparten una única escala; el cardio mantiene la suya en
+        // minutos y no se mezcla con los contadores musculares.
+        let minutesScale: Int = max(Self.cardioReferenceMinutes, summary.cardioMinutes)
 
         return MuscleGroup.allCases.map { (group: MuscleGroup) -> WeeklyMuscleVolumeItem in
             if group == .cardio {
                 return WeeklyMuscleVolumeItem(
                     group: group,
-                    value: cardioMinutes,
+                    primaryValue: summary.cardioMinutes,
+                    secondaryValue: 0,
                     unitSuffix: " min",
                     scale: minutesScale
                 )
             }
 
+            let volume: MuscleSetVolume = summary.volume(for: group)
             return WeeklyMuscleVolumeItem(
                 group: group,
-                value: totals[group] ?? 0,
+                primaryValue: volume.primarySets,
+                secondaryValue: volume.secondarySets,
                 unitSuffix: "",
-                scale: setsScale
+                scale: summary.maxTotalSets
             )
         }
     }
@@ -126,15 +79,21 @@ struct WeeklyMuscleVolumeBarChart: View {
 
 struct WeeklyMuscleVolumeItem: Identifiable {
     let group: MuscleGroup
-    /// Series completadas o, en cardio, minutos acumulados.
-    let value: Int
+    /// Series objetivo (segmento amarillo) o, en cardio, minutos acumulados.
+    let primaryValue: Int
+    /// Series secundarias (segmento azul). El cardio siempre es 0.
+    let secondaryValue: Int
     /// Sufijo de la unidad cuando el valor no son series (` min`).
     let unitSuffix: String
-    /// Escala propia de la unidad de la fila.
+    /// Escala compartida de la barra: el mayor volumen combinado de la semana.
     let scale: Int
 
     var id: String {
         return group.rawValue
+    }
+
+    var totalValue: Int {
+        return max(0, primaryValue) + max(0, secondaryValue)
     }
 }
 
@@ -144,6 +103,14 @@ struct WeeklyMuscleVolumeRow: View {
     let item: WeeklyMuscleVolumeItem
     let labelWidth: CGFloat
     let barHeight: CGFloat
+
+    /// Azul de las series secundarias. Contrasta con el amarillo y con el
+    /// fondo carbón de la pista sin tocar la paleta general.
+    private static let secondarySegmentColor: Color = Color(
+        red: 77.0 / 255.0,
+        green: 141.0 / 255.0,
+        blue: 255.0 / 255.0
+    )
 
     var body: some View {
         HStack(spacing: 8.0) {
@@ -156,29 +123,30 @@ struct WeeklyMuscleVolumeRow: View {
 
             GeometryReader { (proxy: GeometryProxy) in
                 let available: CGFloat = max(proxy.size.width, 0.0)
-                let scale: CGFloat = CGFloat(max(item.scale, 1))
-                let ratio: CGFloat = min(max(CGFloat(item.value) / scale, 0.0), 1.0)
-                let fillWidth: CGFloat = available * ratio
+                let widths: WeeklyMuscleVolumeBarWidths = WeeklyMuscleVolumeBarWidths.widths(
+                    available: available,
+                    primarySets: item.primaryValue,
+                    secondarySets: item.secondaryValue,
+                    maxTotalSets: item.scale
+                )
+                let placement: WeeklyMuscleVolumeLabelPlacement = WeeklyMuscleVolumeLabelLayout.placement(
+                    available: available,
+                    widths: widths,
+                    primaryValue: item.primaryValue,
+                    secondaryValue: item.secondaryValue,
+                    primaryUnitSuffix: item.unitSuffix
+                )
 
                 ZStack(alignment: .leading) {
                     ChamferedRectangle(cut: 2.0)
                         .fill(EndfieldPalette.bgElevated)
 
-                    if fillWidth > 0.0 {
-                        ChamferedRectangle(cut: 2.0)
-                            .fill(EndfieldPalette.accentYellow)
-                            .frame(width: fillWidth)
-                    }
+                    filledSegments(widths: widths)
 
                     ChamferedRectangle(cut: 2.0)
                         .stroke(EndfieldPalette.borderSubtle, lineWidth: 1.0)
 
-                    Text("\(item.value)\(item.unitSuffix)")
-                        .font(EndfieldFont.mono(11.0, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(numberColor(fillWidth: fillWidth))
-                        .padding(.leading, 8.0)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    valueLabels(placement: placement)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -186,12 +154,90 @@ struct WeeklyMuscleVolumeRow: View {
         }
     }
 
-    /// Negro sobre el relleno amarillo cuando la barra cubre el número; blanco
-    /// cuando no hay relleno suficiente (o el valor es 0).
-    private func numberColor(fillWidth: CGFloat) -> Color {
-        if item.value <= 0 {
-            return EndfieldPalette.textPrimary
+    // MARK: Segmentos
+
+    /// Amarillo y azul pegados, sin separación: la barra se recorta una sola
+    /// vez con el bisel de la pista para que el empalme no deje hueco.
+    @ViewBuilder
+    private func filledSegments(widths: WeeklyMuscleVolumeBarWidths) -> some View {
+        if widths.total > 0.0 {
+            HStack(spacing: 0.0) {
+                if widths.primary > 0.0 {
+                    Rectangle()
+                        .fill(EndfieldPalette.accentYellow)
+                        .frame(width: widths.primary)
+                }
+
+                if widths.secondary > 0.0 {
+                    Rectangle()
+                        .fill(Self.secondarySegmentColor)
+                        .frame(width: widths.secondary)
+                }
+            }
+            .frame(height: barHeight)
+            .clipShape(ChamferedRectangle(cut: 2.0))
         }
-        return fillWidth >= 24.0 ? EndfieldPalette.bgPrimary : EndfieldPalette.textPrimary
+    }
+
+    // MARK: Números
+
+    @ViewBuilder
+    private func valueLabels(placement: WeeklyMuscleVolumeLabelPlacement) -> some View {
+        if item.totalValue <= 0 {
+            // Semana sin volumen: pista vacía y el cero en el patrón de siempre.
+            valueLabel(
+                text: "\(item.primaryValue)\(item.unitSuffix)",
+                offset: 8.0,
+                tint: EndfieldPalette.textPrimary,
+                isInside: false,
+                drawsBackground: false
+            )
+        } else {
+            if let offset: CGFloat = placement.primaryOffset {
+                valueLabel(
+                    text: "\(item.primaryValue)\(item.unitSuffix)",
+                    offset: offset,
+                    tint: EndfieldPalette.accentYellow,
+                    isInside: placement.primaryInside,
+                    drawsBackground: !placement.primaryInside
+                )
+            }
+
+            if let offset: CGFloat = placement.secondaryOffset {
+                valueLabel(
+                    text: "\(item.secondaryValue)",
+                    offset: offset,
+                    tint: Self.secondarySegmentColor,
+                    isInside: placement.secondaryInside,
+                    drawsBackground: !placement.secondaryInside
+                )
+            }
+        }
+    }
+
+    /// Un número dentro de su segmento se lee en negro, como hasta ahora. Si el
+    /// segmento es demasiado estrecho el número sale al lado con una placa
+    /// oscura, así sigue siendo legible sin agrandar la barra.
+    private func valueLabel(
+        text: String,
+        offset: CGFloat,
+        tint: Color,
+        isInside: Bool,
+        drawsBackground: Bool
+    ) -> some View {
+        Text(text)
+            .font(EndfieldFont.mono(11.0, weight: .bold))
+            .monospacedDigit()
+            .foregroundStyle(isInside ? EndfieldPalette.bgPrimary : tint)
+            .fixedSize()
+            .padding(.horizontal, drawsBackground ? 2.0 : 0.0)
+            .background {
+                if drawsBackground {
+                    ChamferedRectangle(cut: 2.0)
+                        .fill(EndfieldPalette.bgPrimary.opacity(0.82))
+                }
+            }
+            .padding(.leading, offset)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
