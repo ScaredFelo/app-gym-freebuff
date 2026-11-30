@@ -72,7 +72,7 @@ public struct BigPictureWorkoutView: View {
                     // MARK: - Parrilla de series (historial vs nueva marca)
                     BigPictureSetsGridView(
                         currentExercise: viewModel.bigPictureCurrentExercise,
-                        rows: viewModel.bigPictureSetRows(modelContext: modelContext)
+                        rows: viewModel.bigPictureSetRows()
                     )
 
                     // MARK: - Notas del ejercicio actual

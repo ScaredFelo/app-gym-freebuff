@@ -962,6 +962,11 @@ struct ExerciseCardView: View {
                 .frame(width: 30.0, alignment: .leading)
 
             if exercise.trackingMode.isTimeBased {
+                // Referencia histórica también en ejercicios medidos en tiempo:
+                // solo duración, nunca un peso ficticio.
+                Text("GHOST")
+                    .frame(width: 34.0, alignment: .leading)
+
                 Text("CRONÓMETRO")
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1228,8 +1233,8 @@ struct SetRowView: View {
     }
 
     private var ghostText: String {
-        guard let gw = set.ghostWeight, let gr = set.ghostReps else { return "—" }
-        return "\(String(format: "%.0f", gw))kg × \(gr)"
+        guard let ghostWeight = set.ghostWeight, let ghostReps = set.ghostReps else { return "—" }
+        return GhostMark.text(weight: ghostWeight, reps: ghostReps, mode: .reps)
     }
 }
 
@@ -1275,6 +1280,15 @@ struct TimeSetRowView: View {
                 .monospacedDigit()
                 .foregroundStyle(set.isCompleted ? EndfieldPalette.accentYellow : EndfieldPalette.textSecondary)
                 .frame(width: 30.0, alignment: .leading)
+
+            // Referencia histórica de la serie (solo duración en ejercicios
+            // medidos en tiempo). Misma fuente y formato que Big Picture.
+            Text(ghostText)
+                .font(EndfieldFont.mono(9.0))
+                .foregroundStyle(EndfieldPalette.textSecondary.opacity(0.8))
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .frame(width: 34.0, alignment: .leading)
 
             elapsedView
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1358,6 +1372,14 @@ struct TimeSetRowView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
+    }
+
+    /// Referencia histórica de esta serie. Se alimenta del mismo
+    /// `SetInputState` que el modo normal: `—` cuando la última sesión válida no
+    /// registró esta serie.
+    private var ghostText: String {
+        guard let ghostWeight = set.ghostWeight, let ghostReps = set.ghostReps else { return "—" }
+        return GhostMark.text(weight: ghostWeight, reps: ghostReps, mode: trackingMode)
     }
 
     private var placeholder: String {

@@ -102,6 +102,24 @@ public final class ActiveWorkoutViewModel: ObservableObject {
     private var addedRoutineExerciseIDs: Set<UUID> = []
     private var removedRoutineExercises: [RoutineExercise] = []
 
+    /// Referencias GHOST por `Exercise.id` y número de serie.
+    ///
+    /// Se rellenan una sola vez por entrenamiento con una única consulta al
+    /// historial (`GhostHistoryService.referenceTables`) y son la única fuente
+    /// del ghost para el modo normal y para Big Picture. La clave es el
+    /// ejercicio de catálogo, no la aparición en la rutina: PUSH y UPPER
+    /// comparten referencias.
+    private var ghostReferencesByExercise: [UUID: [Int: GhostReference]] = [:]
+    /// `true` cuando el historial ya se ha cargado correctamente en este ViewModel.
+    private var didLoadGhostReferences = false
+    /// `true` cuando la última lectura del historial falló y sigue pendiente un
+    /// reintento explícito. Evita repetir la consulta por cada ejercicio.
+    private var didFailGhostReferenceLoad = false
+    /// Último error de lectura del historial GHOST (`nil` si la carga fue
+    /// correcta o todavía no se ha intentado). Es un dato de diagnóstico: un
+    /// fallo de lectura **no** equivale a «sin historial».
+    public private(set) var ghostReferenceLoadFailure: String?
+
     private struct RoutineSnapshot {
         let id: UUID
         let exercise: Exercise?
@@ -157,35 +175,10 @@ public final class ActiveWorkoutViewModel: ObservableObject {
         guard let exercise = routineExercise.exercise else { return [] }
 
         let exerciseID = exercise.id
-        let descriptor = FetchDescriptor<WorkoutSetLog>(
-            sortBy: [SortDescriptor(\.date, order: .reverse)]
-        )
 
-        let fetchedLogs = (try? modelContext.fetch(descriptor)) ?? []
-        let allLogs = fetchedLogs.filter { (log: WorkoutSetLog) -> Bool in
-            return log.exercise?.id == exerciseID
-        }
-
-        // Historial de referencia: solo entrenamientos anteriores (nunca la
-        // sesión en curso) y, preferentemente, de esta misma variante de rutina.
-        let sessionID: UUID = session.id
-        let previousLogs = allLogs.filter { (log: WorkoutSetLog) -> Bool in
-            guard log.isCompleted else { return false }
-            guard log.session?.id != sessionID else { return false }
-            guard log.date < session.startDate else { return false }
-            guard let logRoutineExerciseID: UUID = log.routineExerciseID else { return true }
-            return logRoutineExerciseID == routineExercise.id
-        }
-
-        // Para la parrilla de Big Picture solo cuenta la última sesión previa.
-        let lastSessionLogs: [WorkoutSetLog]
-        if let latestSessionID: UUID = previousLogs.first?.session?.id {
-            lastSessionLogs = previousLogs.filter { (log: WorkoutSetLog) -> Bool in
-                return log.session?.id == latestSessionID
-            }
-        } else {
-            lastSessionLogs = previousLogs
-        }
+        // Las referencias se obtienen una sola vez por entrenamiento y se
+        // reutilizan en todas las tarjetas y en Big Picture.
+        loadGhostReferencesIfNeeded(modelContext: modelContext)
 
         let currentLogs = session.setsCompleted.filter { (log: WorkoutSetLog) -> Bool in
             return log.exercise?.id == exerciseID && log.isCompleted
@@ -215,12 +208,12 @@ public final class ActiveWorkoutViewModel: ObservableObject {
             }
             let currentLog = stableLog ?? legacyLog
 
-            let matchingLog = lastSessionLogs.first { (log: WorkoutSetLog) -> Bool in
-                return log.setNumber == i
-            }
-                ?? (lastSessionLogs.indices.contains(i - 1) ? lastSessionLogs[i - 1] : nil)
-            let ghostW = matchingLog?.weight
-            let ghostR = matchingLog?.reps
+            // Referencia histórica: solo la serie con este mismo `setNumber`
+            // dentro de la última sesión válida. Sin fallback posicional: si esa
+            // sesión no registró esta serie, no hay ghost.
+            let reference: GhostReference? = ghostReference(forExerciseID: exerciseID, setNumber: i)
+            let ghostW: Double? = reference?.weight
+            let ghostR: Int? = reference?.reps
             let initialWeight = routineExercise.defaultWeight > 0 ? routineExercise.defaultWeight : (ghostW ?? 0.0)
             let initialReps = routineExercise.targetRepsMax
 
@@ -236,6 +229,90 @@ public final class ActiveWorkoutViewModel: ObservableObject {
         }
 
         return sets
+    }
+
+    // MARK: - Historial GHOST
+
+    /// Carga el historial de referencia una única vez por entrenamiento.
+    ///
+    /// Una sola consulta (`GhostHistoryService.referenceTables`) cubre todos los
+    /// ejercicios de la rutina. No se invalida durante la sesión: el historial de
+    /// sesiones anteriores no cambia mientras hay un entrenamiento activo y la
+    /// sesión en curso nunca es su propia referencia.
+    ///
+    /// Si la lectura falla, el error se conserva en `ghostReferenceLoadFailure`
+    /// y **no** se cachea un historial vacío: `didLoadGhostReferences` sigue en
+    /// `false`, pero el fallo queda marcado para no repetir la consulta por cada
+    /// ejercicio. La recuperación es explícita, con
+    /// `retryGhostReferences(modelContext:)`.
+    private func loadGhostReferencesIfNeeded(modelContext: ModelContext) {
+        guard !didLoadGhostReferences, !didFailGhostReferenceLoad else { return }
+
+        do {
+            ghostReferencesByExercise = try GhostHistoryService.referenceTables(
+                in: modelContext,
+                currentSessionID: session.id,
+                currentStartDate: session.startDate
+            )
+            didLoadGhostReferences = true
+            ghostReferenceLoadFailure = nil
+        } catch {
+            didFailGhostReferenceLoad = true
+            ghostReferenceLoadFailure = String(describing: error)
+            print("[GHOST] No se pudo leer el historial de referencia: \(error)")
+        }
+    }
+
+    /// Reintenta la lectura del historial GHOST tras un fallo y reaplica las
+    /// referencias a las series ya creadas.
+    ///
+    /// Es el único mecanismo de recuperación: no se reintenta solo para no
+    /// repetir consultas por cada tarjeta ni al cambiar de pestaña de la sesión.
+    /// Solo se tocan los campos `ghostWeight`/`ghostReps`: los pesos y
+    /// repeticiones editables, el estado de completado y los registros de la
+    /// sesión actual se conservan intactos.
+    public func retryGhostReferences(modelContext: ModelContext) {
+        didLoadGhostReferences = false
+        didFailGhostReferenceLoad = false
+        ghostReferenceLoadFailure = nil
+        loadGhostReferencesIfNeeded(modelContext: modelContext)
+
+        guard didLoadGhostReferences else { return }
+        applyGhostReferencesToActiveSets()
+    }
+
+    /// Copia las referencias cacheadas sobre las series existentes sin alterar
+    /// nada más. Se usa al reintentar una lectura fallida.
+    private func applyGhostReferencesToActiveSets() {
+        for routineExercise in routine.exercises {
+            guard let exerciseID: UUID = routineExercise.exercise?.id,
+                  var sets = activeSets[routineExercise.id] else { continue }
+
+            for index in sets.indices {
+                let reference: GhostReference? = ghostReference(
+                    forExerciseID: exerciseID,
+                    setNumber: sets[index].setNumber
+                )
+                sets[index].ghostWeight = reference?.weight
+                sets[index].ghostReps = reference?.reps
+            }
+            activeSets[routineExercise.id] = sets
+        }
+    }
+
+    /// Referencia histórica de una serie concreta del ejercicio indicado.
+    /// `nil` significa que la última sesión válida no registró esa serie.
+    public func ghostReference(forExerciseID exerciseID: UUID, setNumber: Int) -> GhostReference? {
+        return ghostReferencesByExercise[exerciseID]?[setNumber]
+    }
+
+    /// Descarta las referencias cacheadas. Solo se usa al cerrar la sesión: las
+    /// referencias de un entrenamiento terminado ya no se reutilizan.
+    private func resetGhostReferences() {
+        ghostReferencesByExercise.removeAll()
+        didLoadGhostReferences = false
+        didFailGhostReferenceLoad = false
+        ghostReferenceLoadFailure = nil
     }
 
     @discardableResult
@@ -273,14 +350,23 @@ public final class ActiveWorkoutViewModel: ObservableObject {
             return false
         }
 
-        let reference: SetInputState? = sets.last
+        // La serie nueva conserva la precarga de peso/reps de la anterior (es
+        // el valor editable), pero el GHOST se busca por su propio `setNumber`:
+        // nunca se hereda el de otra serie.
+        loadGhostReferencesIfNeeded(modelContext: modelContext)
+        let previousSet: SetInputState? = sets.last
+        let nextSetNumber: Int = (sets.map { $0.setNumber }.max() ?? 0) + 1
+        let reference: GhostReference? = routineExercise.exercise.flatMap { (exercise: Exercise) -> GhostReference? in
+            return ghostReference(forExerciseID: exercise.id, setNumber: nextSetNumber)
+        }
+
         sets.append(SetInputState(
-            setNumber: (sets.map { $0.setNumber }.max() ?? 0) + 1,
-            weight: reference?.weight ?? routineExercise.defaultWeight,
-            reps: reference?.reps ?? routineExercise.targetRepsMax,
+            setNumber: nextSetNumber,
+            weight: previousSet?.weight ?? routineExercise.defaultWeight,
+            reps: previousSet?.reps ?? routineExercise.targetRepsMax,
             isCompleted: false,
-            ghostWeight: reference?.ghostWeight,
-            ghostReps: reference?.ghostReps,
+            ghostWeight: reference?.weight,
+            ghostReps: reference?.reps,
             existingLog: nil
         ))
 
@@ -1369,6 +1455,8 @@ public final class ActiveWorkoutViewModel: ObservableObject {
             return session
         }
 
+        // Entrenamiento cerrado: las referencias GHOST dejan de usarse.
+        resetGhostReferences()
         endWorkoutActivity()
         // La sesión acaba de cerrarse: recalcula racha y objetivo del widget.
         // Confirmar el resumen vuelve a llamar a `finishWorkout`, así que solo
@@ -1693,83 +1781,40 @@ public final class ActiveWorkoutViewModel: ObservableObject {
         public let currentText: String?
     }
 
-    public func bigPictureSetRows(modelContext: ModelContext) -> [BigPictureSetRow] {
+    /// Se construye con el mismo `SetInputState` que usa el modo normal: la
+    /// referencia histórica (`ghostWeight`/`ghostReps`) la calcula una sola vez
+    /// `buildSetStates` a través de `GhostHistoryService`, así que esta función
+    /// no consulta SwiftData ni aplica un criterio propio.
+    public func bigPictureSetRows() -> [BigPictureSetRow] {
         guard let id = bigPictureCurrentExerciseID,
               let sets = activeSets[id],
               let exercise = bigPictureCurrentRoutineExercise?.exercise else { return [] }
 
+        let mode: ExerciseTrackingMode = exercise.trackingMode
         let currentSets = sets.sorted { (lhs: SetInputState, rhs: SetInputState) -> Bool in
             return lhs.setNumber < rhs.setNumber
         }
 
-        // Última sesión previa para este ejercicio (excluyendo la sesión en curso).
-        let sessionID: UUID = session.id
-        let descriptor = FetchDescriptor<WorkoutSetLog>(
-            sortBy: [SortDescriptor(\.date, order: .reverse)]
-        )
-        let fetchedPastLogs = (try? modelContext.fetch(descriptor)) ?? []
-        let pastLogs = fetchedPastLogs.filter { (log: WorkoutSetLog) -> Bool in
-            return log.exercise?.id == exercise.id && log.isCompleted && log.session?.id != sessionID
-        }
-
-        // Agrupar por sesión y quedarse con la más reciente.
-        // `pastLogs` viene ordenado por fecha descendente, así que el primer
-        // log pertenece a la última sesión previa.
-        let latestSessionID: UUID? = pastLogs.first?.session?.id
-        let latestSessionLogs: [WorkoutSetLog]
-        if let latestSessionID {
-            let groupedLogs: [UUID?: [WorkoutSetLog]] = Dictionary(grouping: pastLogs) { (log: WorkoutSetLog) -> UUID? in
-                return log.session?.id
-            }
-            if let logs = groupedLogs[latestSessionID] {
-                latestSessionLogs = logs.sorted { (lhs: WorkoutSetLog, rhs: WorkoutSetLog) -> Bool in
-                    return (lhs.setNumber ?? 0) < (rhs.setNumber ?? 0)
-                }
+        return currentSets.map { (set: SetInputState) -> BigPictureSetRow in
+            let previousText: String?
+            if let ghostWeight: Double = set.ghostWeight, let ghostReps: Int = set.ghostReps {
+                previousText = GhostMark.text(weight: ghostWeight, reps: ghostReps, mode: mode)
             } else {
-                latestSessionLogs = []
-            }
-        } else {
-            latestSessionLogs = []
-        }
-
-        var rows: [BigPictureSetRow] = []
-        for set in currentSets {
-            let previous: WorkoutSetLog? = latestSessionLogs.first { (log: WorkoutSetLog) -> Bool in
-                return log.setNumber == set.setNumber
-            }
-            let mode: ExerciseTrackingMode = exercise.trackingMode
-
-            let previousText: String? = previous.map { (log: WorkoutSetLog) -> String in
-                return markText(weight: log.weight, reps: log.reps, mode: mode)
+                previousText = nil
             }
 
             let currentText: String?
             if set.isCompleted, let log = set.existingLog {
-                currentText = markText(weight: log.weight, reps: log.reps, mode: mode)
+                currentText = GhostMark.text(weight: log.weight, reps: log.reps, mode: mode)
             } else {
                 currentText = nil
             }
 
-            rows.append(BigPictureSetRow(
+            return BigPictureSetRow(
                 setNumber: set.setNumber,
                 previousText: previousText,
                 currentText: currentText
-            ))
-        }
-
-        return rows
-    }
-
-    /// Marca de una serie ya registrada: `60 kg · 8` en fuerza y solo la
-    /// duración (`45 s` o `25 min`) en ejercicios medidos en tiempo.
-    private func markText(weight: Double, reps: Int, mode: ExerciseTrackingMode) -> String {
-        switch mode {
-        case .reps:
-            return "\(Int(weight)) kg · \(reps)"
-        case .seconds:
-            return "\(reps) s"
-        case .minutes:
-            return "\(reps) min"
+            )
         }
     }
 
