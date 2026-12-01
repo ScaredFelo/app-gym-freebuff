@@ -477,7 +477,8 @@ public enum ExerciseDuplicateService {
                     routineRewrites: routineRewrites,
                     sessions: snapshot.sessions,
                     logs: logSnapshot.logs,
-                    context: context
+                    context: context,
+                    dataSource: dataSource
                 )
                 deletedRoutineExerciseIDs.formUnion(deleted)
                 report.mergedGroups += 1
@@ -2039,7 +2040,7 @@ public enum ExerciseDuplicateService {
 
     private static func validateBackupRecords(
         _ records: [BackupSessionRecord],
-        assignedTo exerciseID: UUID?,
+        assignedTo: UUID?,
         seenRecordIDs: inout Set<UUID>,
         seenSetIDs: inout Set<UUID>,
         actualRecordIDs: inout Set<UUID>,
@@ -2109,7 +2110,7 @@ public enum ExerciseDuplicateService {
                 sessions: snapshot.sessions
             )
             let keptFlags: MuscleClassificationProvenance = snapshot.provenance[plan.keeper.id] ?? .none
-            let keptSnapshot: BackupExercise = snapshot(
+            let keptSnapshot: BackupExercise = Self.snapshot(
                 of: plan.keeper,
                 provenance: keptFlags,
                 routines: snapshot.routines,
@@ -2118,7 +2119,7 @@ public enum ExerciseDuplicateService {
             )
             let removedSnapshots: [BackupExercise] = plan.duplicates.map { (exercise: Exercise) -> BackupExercise in
                 let flags: MuscleClassificationProvenance = snapshot.provenance[exercise.id] ?? .none
-                return snapshot(
+                return Self.snapshot(
                     of: exercise,
                     provenance: flags,
                     routines: snapshot.routines,
@@ -2205,7 +2206,15 @@ public enum ExerciseDuplicateService {
 
     /// Codificación del backup. Se inyecta en `MergeDataSource` para poder
     /// simular un fallo de construcción antes de escribir nada en disco.
-    static func encode(_ backup: Backup) throws -> Data {
+    ///
+    /// `nonisolated` a propósito: `MergeDataSource` es un tipo anidado y no
+    /// hereda el `@MainActor` del servicio, así que su codificación de backup
+    /// se ejecuta fuera del actor principal. Codificar un `Backup` (solo tipos
+    /// de valor `Codable`, sin objetos de SwiftData) no necesita el hilo
+    /// principal y así una copia grande no lo bloquea. Los errores de
+    /// `JSONEncoder` se siguen propagando con `try`: nunca se devuelve un JSON
+    /// aparentemente válido cuando la codificación falla.
+    nonisolated static func encode(_ backup: Backup) throws -> Data {
         let encoder: JSONEncoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601

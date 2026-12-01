@@ -23,8 +23,10 @@ struct ExerciseSettingsView: View {
     /// confundirse con «sin personalización».
     @State private var provenance: MuscleProvenanceSnapshot = .loading
     /// Estado del guardado: evita ejecuciones simultáneas y permite mostrar el
-    /// error sin cerrar la pantalla.
-    @State private var saveState: ExerciseSettingsSaveState = .idle
+    /// error sin cerrar la pantalla. Se construye con su inicializador real
+    /// (`Phase.idle`); el tipo es una máquina de estados, no un enum, así que
+    /// no existe un miembro `.idle` en `ExerciseSettingsSaveState`.
+    @State private var saveState: ExerciseSettingsSaveState = ExerciseSettingsSaveState()
     /// Fallo al leer la procedencia al abrir la ficha. Bloquea el guardado
     /// hasta que una lectura correcta permita precargar con garantías.
     @State private var loadError: String? = nil

@@ -122,7 +122,7 @@ public enum MuscleProvenanceSnapshot: Equatable {
 
     /// Mapa completo de marcas, o `nil` mientras no haya una consulta correcta.
     public var map: [UUID: MuscleClassificationProvenance]? {
-        guard case .loaded(let byExercise) = self { return nil }
+        guard case .loaded(let byExercise) = self else { return nil }
         return byExercise
     }
 
