@@ -1586,7 +1586,10 @@ public final class ActiveWorkoutViewModel: ObservableObject {
     ///   pruebas para reproducir un fallo de lectura; en la app es la operación
     ///   real.
     /// - Parameter persist: guardado de la baja. Se inyecta en las pruebas para
-    ///   reproducir un fallo de guardado; en la app es `saveOrRollback`.
+    ///   reproducir un fallo de guardado; en la app es `saveOrRollback`. El
+    ///   valor predeterminado se resuelve dentro del cuerpo y no en la firma:
+    ///   `PersistenceService` es interno y un argumento predeterminado de un
+    ///   método público no puede referenciarlo sin ampliar su visibilidad.
     ///
     @discardableResult
     public func cancelWorkout(
@@ -1594,10 +1597,18 @@ public final class ActiveWorkoutViewModel: ObservableObject {
         deleteLinks: (UUID, ModelContext) throws -> Void = { (sessionID: UUID, context: ModelContext) throws -> Void in
             try WorkoutSessionRoutineLinkStore.deleteLinks(forSessionID: sessionID, in: context)
         },
-        persist: (ModelContext, String) -> Bool = { (context: ModelContext, operation: String) -> Bool in
-            return PersistenceService.saveOrRollback(context, operation: operation)
-        }
+        persist: ((ModelContext, String) -> Bool)? = nil
     ) -> Bool {
+        let save: (ModelContext, String) -> Bool
+
+        if let persist {
+            save = persist
+        } else {
+            save = { (context: ModelContext, operation: String) -> Bool in
+                return PersistenceService.saveOrRollback(context, operation: operation)
+            }
+        }
+
         do {
             // La identidad de la rutina de una sesión descartada se va con ella.
             try deleteLinks(session.id, modelContext)
@@ -1615,7 +1626,7 @@ public final class ActiveWorkoutViewModel: ObservableObject {
         restoreOriginalStructure(modelContext: modelContext)
         modelContext.delete(session)
 
-        guard persist(modelContext, "descartar el entrenamiento") else {
+        guard save(modelContext, "descartar el entrenamiento") else {
             saveErrorMessage = "No se ha podido descartar el entrenamiento. Sigue activo: vuelve a intentarlo."
             return false
         }
