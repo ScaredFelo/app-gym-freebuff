@@ -1096,8 +1096,10 @@ final class MigrationProtectionTests: XCTestCase {
             return String(describing: model) == String(describing: ExerciseMuscleProvenance.self)
         })
         XCTAssertEqual(AppSchemaV7.versionIdentifier, Schema.Version(7, 0, 0))
-        XCTAssertEqual(AppMigrationPlan.schemas.count, 4)
-        XCTAssertEqual(AppMigrationPlan.stages.count, 3)
+        // El plan crece con cada versión que cambia la forma del esquema: una
+        // etapa y un esquema por paso real (V1, V5, V6, V7 y V8).
+        XCTAssertEqual(AppMigrationPlan.schemas.count, 5)
+        XCTAssertEqual(AppMigrationPlan.stages.count, 4)
     }
 
     func testOldBackupWithoutProvenanceStillDecodes() throws {

@@ -90,6 +90,14 @@ enum BackupIssueCode: String, Codable, Equatable {
     case duplicateFolderID
     case missingFolderName
     case unknownRoutineFolder
+    /// La base tiene más de una relación sesión → rutina para una misma sesión.
+    case duplicateSessionRoutineLink
+    /// La copia declara una rutina para una sesión, pero esa rutina no está en
+    /// el archivo. La identidad se conserva: no se pierde historial.
+    case unknownSessionRoutineID
+    /// No se pudieron leer las relaciones sesión ↔ rutina al exportar: la copia
+    /// se genera sin esa identidad y no se inventa ninguna rutina.
+    case unreadableSessionRoutineLink
 }
 
 struct BackupIssue: Identifiable, Equatable {
@@ -345,6 +353,15 @@ struct WorkoutSessionBackupDTO: Codable {
     var id: UUID
     var routineName: String
     var startDate: Date
+    /// Rutina desde la que se inició la sesión (identidad de
+    /// `WorkoutSessionRoutineLink`). Opcional para seguir leyendo copias
+    /// anteriores al vínculo: una sesión sin él se restaura sin relación y se
+    /// atribuye por su información estructural, como siempre.
+    ///
+    /// Viaja dentro de la sesión, y no como una lista aparte, porque la relación
+    /// es 1:1 y así el formato no puede contener dos vínculos para una misma
+    /// sesión (el UUID de sesión ya es único).
+    var routineID: UUID? = nil
     var endDate: Date?
     var totalVolumeKg: Double
     var exercises: [WorkoutExerciseBackupDTO]
@@ -372,7 +389,13 @@ struct SettingsBackupDTO: Codable {
 /// Raíz del archivo JSON de copia de seguridad.
 struct AppBackupData: Codable {
     /// Versión del formato de copia soportada por esta build.
-    static let currentVersion: Int = 1
+    ///
+    /// - 1: formato inicial (rutinas, sesiones, ajustes).
+    /// - 2: la sesión puede declarar la rutina con la que se inició
+    ///   (`WorkoutSessionBackupDTO.routineID`). El campo es opcional, así que
+    ///   las copias de la versión 1 se siguen leyendo y se restauran sin
+    ///   relación explícita.
+    static let currentVersion: Int = 2
 
     var version: Int
     var exportDate: Date
@@ -556,6 +579,11 @@ enum BackupManager {
         )
     }
 
+    /// Limpieza de la tabla de relaciones sesión ↔ rutina antes de sustituir el
+    /// historial. Se inyecta en las pruebas para reproducir un fallo de lectura;
+    /// en la app es `WorkoutSessionRoutineLinkStore.deleteAllLinks(in:)`.
+    typealias LinkCleaner = (ModelContext) throws -> Void
+
     /// Sustituye las rutinas, las sesiones y los ajustes actuales por los del
     /// archivo indicado, guardando antes una copia automática de los datos que
     /// se van a sobrescribir.
@@ -586,7 +614,10 @@ enum BackupManager {
     static func restoreBackup(
         using plan: BackupImportPlan,
         context: ModelContext,
-        safetyCopyDirectory overrideDirectory: URL? = nil
+        safetyCopyDirectory overrideDirectory: URL? = nil,
+        deleteLinks: LinkCleaner = { (context: ModelContext) throws -> Void in
+            try WorkoutSessionRoutineLinkStore.deleteAllLinks(in: context)
+        }
     ) throws -> BackupImportResult {
         guard plan.report.canImport else {
             throw BackupError.validationFailed(plan.report)
@@ -595,7 +626,11 @@ enum BackupManager {
         // Copia automática previa: si no se puede guardar, no se toca nada.
         try saveSafetyCopy(context: context, directory: overrideDirectory)
 
-        let importedRoutineIDs: [UUID] = try applyBackup(plan, context: context)
+        let importedRoutineIDs: [UUID] = try applyBackup(
+            plan,
+            context: context,
+            deleteLinks: deleteLinks
+        )
         return BackupImportResult(
             report: plan.report,
             importedRoutineIDs: importedRoutineIDs
@@ -642,8 +677,27 @@ enum BackupManager {
         let folders: [RoutineFolder] = (try? context.fetch(
             FetchDescriptor<RoutineFolder>(sortBy: [SortDescriptor(\RoutineFolder.sortOrder)])
         )) ?? []
-
         var issues: [BackupIssue] = []
+
+        // La identidad rutina ↔ sesión se lee en una sola consulta y viaja con
+        // cada sesión. La entidad puede no existir en una base de prueba con un
+        // esquema anterior (mismo criterio que `RoutineFolder` y
+        // `AssistedWeekPlan`), pero un fallo de lectura no se silencia: la copia
+        // se genera sin identidad y con un aviso explícito en el informe.
+        var links: [WorkoutSessionRoutineLink] = []
+        do {
+            links = try WorkoutSessionRoutineLinkStore.links(in: context)
+        } catch {
+            print("[Backup] No se pudieron leer las relaciones sesión-rutina: \(error)")
+            issues.append(
+                BackupIssue(
+                    category: .warning,
+                    code: .unreadableSessionRoutineLink,
+                    message: "No se ha podido leer la relación entre las sesiones y sus rutinas. La copia se genera con el historial completo, pero sin esa identidad: no se inventa ninguna rutina."
+                )
+            )
+        }
+        let routineIDBySession: [UUID: UUID] = WorkoutSessionRoutineLinkStore.uniqueRoutineIDBySession(links)
         var exerciseSnapshotsByName: [String: ExerciseBackupDTO] = [:]
         var exerciseSnapshotsByID: [UUID: ExerciseBackupDTO] = [:]
         for exercise in exercises {
@@ -674,6 +728,20 @@ enum BackupManager {
             }
         }
 
+        // Una sesión con dos rutinas distintas no se exporta con una de ellas
+        // elegida al azar: se exporta sin identidad y con un aviso explícito.
+        for sessionID in WorkoutSessionRoutineLinkStore.ambiguousSessionIDs(links).sorted(by: { (lhs: UUID, rhs: UUID) -> Bool in
+            return lhs.uuidString < rhs.uuidString
+        }) {
+            issues.append(
+                BackupIssue(
+                    category: .warning,
+                    code: .duplicateSessionRoutineLink,
+                    message: "La sesión \(sessionID.uuidString) tiene más de una rutina asociada. Se exportará sin identidad de rutina en lugar de elegir una de ellas."
+                )
+            )
+        }
+
         var routineDTOs: [RoutineBackupDTO] = []
         routineDTOs.reserveCapacity(routines.count)
         for routine in routines {
@@ -689,6 +757,7 @@ enum BackupManager {
         let sessionDTOs: [WorkoutSessionBackupDTO] = sessions.map { (session: WorkoutSession) -> WorkoutSessionBackupDTO in
             return makeSessionDTO(
                 session,
+                routineID: routineIDBySession[session.id],
                 exerciseSnapshotsByName: exerciseSnapshotsByName,
                 exerciseSnapshotsByID: exerciseSnapshotsByID
             )
@@ -827,6 +896,7 @@ enum BackupManager {
 
     private static func makeSessionDTO(
         _ session: WorkoutSession,
+        routineID: UUID?,
         exerciseSnapshotsByName: [String: ExerciseBackupDTO],
         exerciseSnapshotsByID: [UUID: ExerciseBackupDTO]
     ) -> WorkoutSessionBackupDTO {
@@ -888,6 +958,7 @@ enum BackupManager {
             id: session.id,
             routineName: session.routineName,
             startDate: session.startDate,
+            routineID: routineID,
             endDate: session.endDate,
             totalVolumeKg: session.totalVolumeKg,
             exercises: exercises,
@@ -1369,10 +1440,23 @@ enum BackupManager {
         var setIDs: Set<UUID> = []
         for session in backup.sessions {
             if !sessionIDs.insert(session.id).inserted {
+                // Un UUID de sesión repetido bloquearía también dos relaciones
+                // distintas para la misma sesión: la identidad ya no sería
+                // única y no se puede elegir una de forma segura.
                 add(
                     .incompatible,
                     .duplicateSessionID,
                     "El UUID de sesión \(session.id.uuidString) aparece más de una vez en la copia."
+                )
+            }
+            // La rutina de la sesión puede haber desaparecido del catálogo; la
+            // identidad se conserva igualmente (no se pierde historial) y solo
+            // se avisa de que hoy no existe.
+            if let routineID = session.routineID, !availableRoutineIDs.contains(routineID) {
+                add(
+                    .warning,
+                    .unknownSessionRoutineID,
+                    "La sesión \(session.id.uuidString) está relacionada con la rutina \(routineID.uuidString), que no está en la copia. Se conservará la identidad tal cual, sin inventar una rutina."
                 )
             }
             if let endDate = session.endDate, endDate < session.startDate {
@@ -1541,7 +1625,11 @@ enum BackupManager {
     /// ningún `save()` intermedio entre el borrado y la reconstrucción, de modo
     /// que un fallo deshace todos los cambios pendientes con `rollback()` y deja
     /// intactos los datos que el usuario ya tenía.
-    private static func applyBackup(_ plan: BackupImportPlan, context: ModelContext) throws -> [UUID] {
+    private static func applyBackup(
+        _ plan: BackupImportPlan,
+        context: ModelContext,
+        deleteLinks: LinkCleaner
+    ) throws -> [UUID] {
         let wasAutosaveEnabled: Bool = context.autosaveEnabled
         context.autosaveEnabled = false
         defer {
@@ -1552,10 +1640,14 @@ enum BackupManager {
         do {
             importedRoutineIDs = try replaceExistingData(
                 with: plan.backup,
-                context: context
+                context: context,
+                deleteLinks: deleteLinks
             )
             try context.save()
         } catch {
+            // Un fallo de limpieza de relaciones llega aquí como cualquier otro:
+            // se deshace todo (sesiones, relaciones y rutinas siguen como
+            // estaban) y la restauración se declara fallida.
             context.rollback()
             throw BackupError.restoreFailed
         }
@@ -1576,7 +1668,8 @@ enum BackupManager {
 
     private static func replaceExistingData(
         with backup: AppBackupData,
-        context: ModelContext
+        context: ModelContext,
+        deleteLinks: LinkCleaner
     ) throws -> [UUID] {
         // `try?` para que una copia sobre una base sin el modelo de carpetas
         // (por ejemplo, un store de prueba con un esquema anterior) siga
@@ -1590,6 +1683,12 @@ enum BackupManager {
         for plan in assistedPlans {
             context.delete(plan)
         }
+
+        // Las relaciones sesión ↔ rutina se sustituyen con el historial: una
+        // fila que apunte a una sesión borrada sería una asociación huérfana.
+        // El error de lectura se propaga: si no se puede limpiar la tabla, no
+        // se sigue borrando sesiones y la restauración entera se deshace.
+        try deleteLinks(context)
 
         let sessions: [WorkoutSession] = try context.fetch(FetchDescriptor<WorkoutSession>())
         for session in sessions {
@@ -1835,6 +1934,16 @@ enum BackupManager {
             routineName: dto.routineName
         )
         context.insert(session)
+
+        // La copia conserva el UUID exacto de la rutina. Una copia anterior al
+        // vínculo (sin el campo) se restaura sin relación, como siempre.
+        if let routineID: UUID = dto.routineID {
+            try WorkoutSessionRoutineLinkStore.record(
+                sessionID: session.id,
+                routineID: routineID,
+                in: context
+            )
+        }
 
         var setLogs: [WorkoutSetLog] = []
         var records: [WorkoutExerciseRecord] = []

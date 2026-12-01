@@ -17,19 +17,24 @@ struct ExerciseSettingsView: View {
     /// Copia editable completa. El ejercicio persistido queda intacto hasta
     /// que el servicio confirme el guardado; cancelar solo descarta este valor.
     @State private var draft: ExerciseSettingsDraft
-    /// Marcas de procedencia persistidas. Se cargan en lote con
-    /// `ModelContext.fetch` (que propaga errores) en lugar de `@Query`, que no
-    /// expone el fallo de su lectura: una consulta fallida no puede
-    /// confundirse con «sin personalización».
-    @State private var provenance: MuscleProvenanceSnapshot = .loading
+    /// Estado de la lectura de la procedencia del ejercicio abierto.
+    ///
+    /// EXERCISE EDITOR 01: la lectura se hace **una vez** al abrir la ficha y su
+    /// resultado se guarda con su estado explícito (ausencia legítima de fila,
+    /// lectura correcta, fallo de consulta o conflicto). Antes el resultado se
+    /// volvía a leer desde este `@State` inmediatamente después de escribirlo:
+    /// si SwiftUI no aplicaba esa escritura (por ejemplo al modificar estado
+    /// durante la actualización de la vista en `onAppear`), una lectura
+    /// correcta se presentaba como `AVS.00`. Ahora la decisión usa el valor
+    /// devuelto por el lector, nunca una relectura del estado.
+    @State private var provenanceState: ExerciseSettingsProvenanceLoadState = ExerciseSettingsProvenanceLoadState()
     /// Estado del guardado: evita ejecuciones simultáneas y permite mostrar el
     /// error sin cerrar la pantalla. Se construye con su inicializador real
     /// (`Phase.idle`); el tipo es una máquina de estados, no un enum, así que
     /// no existe un miembro `.idle` en `ExerciseSettingsSaveState`.
     @State private var saveState: ExerciseSettingsSaveState = ExerciseSettingsSaveState()
-    /// Fallo al leer la procedencia al abrir la ficha. Bloquea el guardado
-    /// hasta que una lectura correcta permita precargar con garantías.
-    @State private var loadError: String? = nil
+    /// `true` solo cuando la precarga de la inferencia se ha aplicado con una
+    /// procedencia correctamente leída. Bloquea el guardado hasta entonces.
     @State private var didLoadValues: Bool = false
 
     init(exercise: Exercise) {
@@ -44,20 +49,17 @@ struct ExerciseSettingsView: View {
 
                 ScrollView {
                     LazyVStack(spacing: 14.0) {
-                        if let loadError {
-                            provenanceUnavailablePanel(message: loadError)
+                        // Solo un fallo real (lectura fallida o filas
+                        // contradictorias) muestra AVS.00. Un estado `.idle`
+                        // —todavía sin consultar— no es un error.
+                        if let failure: String = provenanceState.failure {
+                            provenanceUnavailablePanel(message: failure)
                         }
 
-                        identityPanel
-                        configurationPanel
-                        executionPanel
-                        musclesPanel
-                        biomechanicsPanel
-                        notesPanel
-
-                        if draft.requiresStraps {
-                            strapsPanel
-                        }
+                        // Contenido editable. Se deshabilita entero mientras no
+                        // haya una lectura correcta de la procedencia; el panel
+                        // de AVS.00 y su botón REINTENTAR quedan fuera.
+                        editableContent
 
                         Color.clear
                             .frame(height: 8.0)
@@ -101,8 +103,39 @@ struct ExerciseSettingsView: View {
 
     // MARK: - Estado del guardado
 
+    /// Permisos derivados del estado de procedencia: única fuente de verdad del
+    /// bloqueo. `.idle`, `.loading` y `.failed` dejan la ficha en solo lectura;
+    /// solo `.loaded` (con marcas o con ausencia legítima de fila) habilita la
+    /// edición y el guardado.
+    private var editorAccess: ExerciseSettingsEditorAccess {
+        return ExerciseSettingsEditorAccess(state: provenanceState)
+    }
+
+    /// Formulario editable de la ficha.
+    ///
+    /// El `.disabled` se aplica a este grupo y no a la jerarquía completa para
+    /// que REINTENTAR LECTURA siga disponible: el panel de AVS.00 vive fuera.
+    /// Con el formulario bloqueado no puede haber ediciones que un reintento
+    /// correcto sobrescriba al aplicar la clasificación resuelta.
+    @ViewBuilder
+    private var editableContent: some View {
+        Group {
+            identityPanel
+            configurationPanel
+            executionPanel
+            musclesPanel
+            biomechanicsPanel
+            notesPanel
+
+            if draft.requiresStraps {
+                strapsPanel
+            }
+        }
+        .disabled(!editorAccess.allowsEditing)
+    }
+
     private var canSave: Bool {
-        return didLoadValues && loadError == nil && !saveState.isSaving
+        return didLoadValues && editorAccess.allowsSave && !saveState.isSaving
     }
 
     /// Visibilidad de la alerta ligada al estado: la alerta solo se cierra
@@ -141,6 +174,9 @@ struct ExerciseSettingsView: View {
                 .font(EndfieldFont.label(9.0, weight: .bold))
                 .foregroundStyle(EndfieldPalette.accentYellow)
                 .buttonStyle(.plain)
+                // Depende del estado de procedencia, no del bloqueo del
+                // formulario: es la salida del modo de solo lectura.
+                .disabled(!editorAccess.allowsRetry)
             }
         }
     }
@@ -512,13 +548,25 @@ struct ExerciseSettingsView: View {
     /// ejercicio persistido.
     private func loadResolvedValues() {
         guard !didLoadValues else { return }
+        // Una sola consulta en vuelo: pulsar REINTENTAR varias veces seguidas
+        // no lanza lecturas concurrentes ni repite la precarga.
+        guard provenanceState.begin() else { return }
 
-        provenance = MuscleProvenanceStore.snapshot(in: modelContext)
-        guard let flags: MuscleClassificationProvenance = provenance.flags(for: exercise.id) else {
-            loadError = "No se pudo leer la personalización muscular de este ejercicio."
+        // Se decide con el resultado devuelto por el lector, no releyendo el
+        // `@State` que se acaba de escribir.
+        let loaded: ExerciseSettingsProvenanceLoadState = ExerciseSettingsProvenanceLoader.load(
+            for: draft.exerciseID,
+            in: modelContext
+        )
+        provenanceState = loaded
+
+        guard let flags: MuscleClassificationProvenance = loaded.flags else {
+            // Se conserva lo guardado: no se precarga inferencia, no se
+            // escribe nada y el borrador sigue intacto.
+            didLoadValues = false
             return
         }
-        loadError = nil
+
         didLoadValues = true
 
         let resolved: ResolvedExerciseInfo = ExerciseKnowledgeService.resolvedInfo(
@@ -529,7 +577,13 @@ struct ExerciseSettingsView: View {
     }
 
     /// Reintenta la precarga después de un fallo de lectura de procedencia.
+    ///
+    /// Vuelve a consultar con la identidad real del ejercicio, actualiza el
+    /// estado del editor si la lectura es correcta y, si vuelve a fallar,
+    /// conserva los músculos guardados y el borrador actual. No crea ninguna
+    /// entidad ni guarda cambios.
     private func retryLoad() {
+        guard !provenanceState.isLoading else { return }
         didLoadValues = false
         loadResolvedValues()
     }
@@ -548,7 +602,7 @@ struct ExerciseSettingsView: View {
     private func saveChanges() {
         guard saveState.begin() else { return }
 
-        guard didLoadValues, loadError == nil else {
+        guard didLoadValues, editorAccess.allowsSave else {
             saveState.fail("No se pudo leer la personalización muscular. Reintenta la lectura antes de guardar.")
             return
         }

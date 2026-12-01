@@ -84,6 +84,12 @@ public final class WorkoutSession {
     public var totalVolumeKg: Double
     /// Nombre de la rutina ejecutada. Se guarda para poder listar sesiones
     /// históricas desde el calendario sin depender de relaciones eliminadas.
+    ///
+    /// Es un dato **descriptivo**: no identifica la rutina. La identidad vive en
+    /// `WorkoutSessionRoutineLink` (entidad independiente, esquema `V8`), que
+    /// relaciona `WorkoutSession.id` con `Routine.id` mediante UUID. Este modelo
+    /// conserva exactamente su forma histórica de V7 para que la migración
+    /// V7 → V8 solo añada una tabla.
     public var routineName: String = ""
 
     /// Datos codificados de muestras de pulso. Opcional para que SwiftData

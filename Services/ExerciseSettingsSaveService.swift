@@ -357,6 +357,188 @@ public struct ExerciseSettingsSaveState: Equatable {
     }
 }
 
+// MARK: - Estado de la lectura de procedencia en la ficha
+
+/// Estado de la lectura de la procedencia muscular cuando se abre la ficha del
+/// ejercicio.
+///
+/// EXERCISE EDITOR 01: la pantalla distingue explícitamente los cuatro estados
+/// que el aviso `AVS.00` había mezclado:
+///
+/// 1. `.loaded` con marcas: procedencia existente y legible (se puede editar).
+/// 2. `.loaded(.none)`: **no hay fila** y la consulta ha ido bien. Es una
+///    ausencia legítima, no un error: el ejercicio nunca personalizó sus
+///    listas y la inferencia del catálogo sigue aplicándose como siempre.
+/// 3. `.failed`: la consulta no se pudo completar. No se ha leído nada, no se
+///    escribe nada y la ficha permite reintentar.
+/// 4. `.failed` por conflicto (filas contradictorias): no se elige ninguna.
+///
+/// `.idle` es «todavía no se ha consultado»: **nunca** se presenta como error.
+public struct ExerciseSettingsProvenanceLoadState: Equatable {
+    public enum Phase: Equatable {
+        /// Todavía no se ha consultado.
+        case idle
+        /// Consulta en curso (bloquea una segunda consulta simultánea).
+        case loading
+        /// Consulta correcta; `.none` significa «sin fila», no «error».
+        case loaded(MuscleClassificationProvenance)
+        /// Consulta fallida o datos contradictorios.
+        case failed(String)
+    }
+
+    public private(set) var phase: Phase
+
+    public init(phase: Phase = .idle) {
+        self.phase = phase
+    }
+
+    public var isLoading: Bool {
+        if case .loading = phase { return true }
+        return false
+    }
+
+    /// `true` solo con una consulta correcta: es la condición para editar y
+    /// guardar.
+    public var isLoaded: Bool {
+        if case .loaded = phase { return true }
+        return false
+    }
+
+    /// Marcas leídas, o `nil` si no hay una consulta correcta.
+    public var flags: MuscleClassificationProvenance? {
+        if case .loaded(let flags) = phase { return flags }
+        return nil
+    }
+
+    /// Mensaje de error, o `nil` si no lo hay.
+    public var failure: String? {
+        if case .failed(let message) = phase { return message }
+        return nil
+    }
+
+    /// Marca el inicio de una consulta. Devuelve `false` si ya hay una en
+    /// curso: pulsar REINTENTAR varias veces seguidas no lanza consultas
+    /// concurrentes ni repite el trabajo.
+    public mutating func begin() -> Bool {
+        guard !isLoading else { return false }
+        phase = .loading
+        return true
+    }
+
+    public mutating func succeed(_ flags: MuscleClassificationProvenance) {
+        phase = .loaded(flags)
+    }
+
+    public mutating func fail(_ message: String) {
+        phase = .failed(message)
+    }
+}
+
+/// Permisos del editor derivados del estado de procedencia.
+///
+/// EXERCISE EDITOR 01.1: mientras no haya una lectura correcta, la ficha es de
+/// solo lectura. Antes solo se bloqueaba LISTO, así que se podían cambiar
+/// músculos y campos biomecánicos sobre un aviso que dice «se muestran los
+/// músculos guardados; reintenta la lectura para poder editar», y un reintento
+/// correcto después aplicaba `applyResolvedValues` y sobrescribía esos cambios
+/// temporales.
+///
+/// Es un valor **derivado**: no guarda estado propio ni duplica la fuente de
+/// verdad (`ExerciseSettingsProvenanceLoadState`).
+public struct ExerciseSettingsEditorAccess: Equatable {
+    /// Controles de edición del formulario.
+    public let allowsEditing: Bool
+    /// Botón LISTO (el guardado real exige además que el borrador se haya
+    /// precargado y que no haya otro guardado en curso).
+    public let allowsSave: Bool
+    /// Botón REINTENTAR LECTURA. Se calcula por separado para que el bloqueo del
+    /// formulario no lo desactive: en `.failed` es la única salida.
+    public let allowsRetry: Bool
+
+    public init(state: ExerciseSettingsProvenanceLoadState) {
+        let loaded: Bool = state.isLoaded
+        self.allowsEditing = loaded
+        self.allowsSave = loaded
+        self.allowsRetry = state.failure != nil && !state.isLoading
+    }
+}
+
+/// Lectura de la procedencia de **un** ejercicio para la ficha de ajustes.
+///
+/// Resuelve de una sola consulta los cuatro estados de
+/// `ExerciseSettingsProvenanceLoadState`, con la identidad real del ejercicio
+/// (`Exercise.id`) y sin escribir nada:
+///
+/// - Sin fila → `.loaded(.none)`. La ausencia de registro no se confunde con un
+///   fallo de consulta ni se materializa una entidad para «arreglarla».
+/// - Una fila → sus marcas.
+/// - Varias filas idénticas → sus marcas (representan el mismo hecho repetido).
+/// - Varias filas **contradictorias** → `.failed` con un aviso de integridad.
+///   No se elige ninguna fila ni se combinan flags opuestos.
+/// - Error de SwiftData → `.failed` con el detalle, sin tocar la base.
+public enum ExerciseSettingsProvenanceLoader {
+
+    /// Lector de filas de un ejercicio. Se inyecta en las pruebas para simular
+    /// un fallo de consulta o un conflicto; en la app es
+    /// `MuscleProvenanceStore.rows(for:in:)`.
+    public typealias RowsReader = (ModelContext, UUID) throws -> [ExerciseMuscleProvenance]
+
+    /// Aviso de integridad: dos filas del mismo ejercicio dicen cosas
+    /// distintas. Se detiene la edición en lugar de decidir por el usuario.
+    public static let conflictingRowsMessage: String =
+        "La procedencia muscular de este ejercicio tiene varias filas contradictorias. No se ha elegido ninguna y no se ha modificado nada; reintenta la lectura o revisa los datos del ejercicio."
+
+    static let readFailureMessage: String =
+        "No se pudo leer la personalización muscular de este ejercicio."
+
+    /// Lee la procedencia del ejercicio indicado.
+    ///
+    /// - Parameters:
+    ///   - exerciseID: `Exercise.id` del ejercicio abierto.
+    ///   - context: contexto de la ficha; solo se consulta.
+    ///   - read: lectura de filas. Inyectable para las pruebas.
+    /// - Returns: `.loaded(flags)` (incluida `.none`) o `.failed(motivo)`.
+    public static func load(
+        for exerciseID: UUID,
+        in context: ModelContext,
+        read: RowsReader = { (context: ModelContext, exerciseID: UUID) throws -> [ExerciseMuscleProvenance] in
+            return try MuscleProvenanceStore.rows(for: exerciseID, in: context)
+        }
+    ) -> ExerciseSettingsProvenanceLoadState {
+        let rows: [ExerciseMuscleProvenance]
+        do {
+            rows = try read(context, exerciseID)
+        } catch {
+            // Un fallo de lectura no autoriza a escribir ni a suponer `.none`.
+            return ExerciseSettingsProvenanceLoadState(phase: .failed("\(readFailureMessage) \(error)"))
+        }
+
+        guard let first: ExerciseMuscleProvenance = rows.first else {
+            // Ausencia legítima de registro: la consulta fue correcta.
+            return ExerciseSettingsProvenanceLoadState(phase: .loaded(.none))
+        }
+
+        let hasContradiction: Bool = rows.contains { (row: ExerciseMuscleProvenance) -> Bool in
+            return row.hasCustomPrimaryMuscles != first.hasCustomPrimaryMuscles
+                || row.hasCustomSecondaryMuscles != first.hasCustomSecondaryMuscles
+        }
+        guard !hasContradiction else {
+            return ExerciseSettingsProvenanceLoadState(phase: .failed(conflictingRowsMessage))
+        }
+
+        // Filas idénticas (un duplicado accidental, no contradictorio): no se
+        // pierde ninguna marca y la ficha puede editarse.
+        return ExerciseSettingsProvenanceLoadState(
+            phase: .loaded(
+                MuscleClassificationProvenance(
+                    hasCustomPrimary: first.hasCustomPrimaryMuscles,
+                    hasCustomSecondary: first.hasCustomSecondaryMuscles
+                )
+            )
+        )
+    }
+}
+
 // MARK: - Guardado transaccional
 
 /// Guarda la ficha del ejercicio en un contexto propio.

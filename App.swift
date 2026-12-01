@@ -137,6 +137,30 @@ enum AppSchemaV7: VersionedSchema {
     }
 }
 
+/// Versión 8: añade la relación persistente entre una sesión y la rutina con la
+/// que se inició.
+///
+/// Se guarda en una **entidad nueva** (`WorkoutSessionRoutineLink`, con
+/// `sessionID` y `routineID` como UUID) y no como una propiedad de
+/// `WorkoutSession`: las versiones de esquema de este proyecto comparten las
+/// clases vivas, así que una propiedad nueva en `WorkoutSession` cambiaría el
+/// checksum de `AppSchemaV1`…`V7` a la vez y el contenedor no podría distinguir
+/// la versión nueva de las anteriores. Como `AssistedWeekPlan` (V5),
+/// `RoutineFolder` (V6) y `ExerciseMuscleProvenance` (V7), este paso solo añade
+/// una tabla: la de sesiones de una instalación existente no cambia y ninguna
+/// regla `deleteRule` puede arrastrar historial.
+///
+/// Las sesiones anteriores a esta versión no reciben ninguna fila: su
+/// atribución sigue siendo la estructural (`WorkoutSetLog.routineExerciseID →
+/// RoutineExercise.id`), nunca el nombre.
+enum AppSchemaV8: VersionedSchema {
+    static var versionIdentifier: Schema.Version { Schema.Version(8, 0, 0) }
+
+    static var models: [any PersistentModel.Type] {
+        AppSchemaV7.models + [WorkoutSessionRoutineLink.self]
+    }
+}
+
 /// Plan de migración de SwiftData.
 ///
 /// Solo se registran las etapas que cambian de verdad la forma del esquema:
@@ -145,6 +169,10 @@ enum AppSchemaV7: VersionedSchema {
 /// - `AppSchemaV5 -> AppSchemaV6`: añade la entidad `RoutineFolder`.
 /// - `AppSchemaV6 -> AppSchemaV7`: añade la entidad
 ///   `ExerciseMuscleProvenance` (procedencia de las listas musculares).
+/// - `AppSchemaV7 -> AppSchemaV8`: añade la entidad
+///   `WorkoutSessionRoutineLink` (rutina de cada sesión). Es ligera porque solo
+///   crea una tabla vacía: no se altera ninguna tabla existente y las sesiones
+///   antiguas quedan sin relación explícita.
 ///
 /// `AppSchemaV2`, `AppSchemaV3` y `AppSchemaV4` siguen definidas (las usan los
 /// tests y documentan qué revisión introdujo cada campo), pero **no** llevan
@@ -163,13 +191,14 @@ enum AppSchemaV7: VersionedSchema {
 /// repetido impide abrir el contenedor.
 enum AppMigrationPlan: SchemaMigrationPlan {
     static var schemas: [any VersionedSchema.Type] {
-        [AppSchemaV1.self, AppSchemaV5.self, AppSchemaV6.self, AppSchemaV7.self]
+        [AppSchemaV1.self, AppSchemaV5.self, AppSchemaV6.self, AppSchemaV7.self, AppSchemaV8.self]
     }
     static var stages: [MigrationStage] {
         [
             .lightweight(fromVersion: AppSchemaV1.self, toVersion: AppSchemaV5.self),
             .lightweight(fromVersion: AppSchemaV5.self, toVersion: AppSchemaV6.self),
-            .lightweight(fromVersion: AppSchemaV6.self, toVersion: AppSchemaV7.self)
+            .lightweight(fromVersion: AppSchemaV6.self, toVersion: AppSchemaV7.self),
+            .lightweight(fromVersion: AppSchemaV7.self, toVersion: AppSchemaV8.self)
         ]
     }
 }
@@ -280,7 +309,7 @@ enum StoreBootstrap {
     /// persistencia y migración siguen pasando su propio `storeURL` y, por
     /// tanto, siguen usando disco exactamente igual que antes.
     static func makeContainer(storeURL: URL? = nil) -> Outcome {
-        let schema = Schema(versionedSchema: AppSchemaV7.self)
+        let schema = Schema(versionedSchema: AppSchemaV8.self)
         let opensTemporaryStoreForTestHost: Bool = storeURL == nil && TestEnvironment.isTestHost
 
         do {
@@ -536,11 +565,23 @@ struct AppGymApp: App {
         MockDataGenerator.alignCatalogEquipmentIfNeeded(context: context)
 
         // Sesiones que quedaron abiertas tras un cierre inesperado. La que se
-        // va a reanudar se conserva intacta.
-        WorkoutSessionCleanup.closeStaleSessions(
+        // va a reanudar se conserva intacta. Una sesión sin series solo se
+        // elimina si sus relaciones se han limpiado; si la limpieza no se
+        // completa (lectura fallida o guardado fallido) queda constancia en el
+        // log y la sesión se conserva.
+        let cleanup: WorkoutSessionCleanup.Outcome = WorkoutSessionCleanup.closeStaleSessions(
             context: context,
             keeping: ActiveWorkoutStateStore.load()?.activeWorkoutID
         )
+        if cleanup.hasIssues {
+            print("[Arranque] La limpieza de sesiones sin finalizar no se ha completado: \(cleanup)")
+        }
+        if cleanup.pendingChangesUnpersisted {
+            print("[Arranque] No se pudieron persistir los cambios pendientes del arranque: no se ha iniciado la limpieza de sesiones.")
+        }
+        if cleanup.saveFailed {
+            print("[Arranque] La limpieza de sesiones no se ha guardado: se ha deshecho y no se anuncia ninguna sesión eliminada ni cerrada.")
+        }
 
         WidgetStreakStore.refresh(modelContext: context)
     }

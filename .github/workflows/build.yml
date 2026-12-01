@@ -4069,7 +4069,7 @@ jobs:
         env:
           RESULT_BUNDLE: ${{ runner.temp }}/TestResults.xcresult
           COUNTS_FILE: ${{ runner.temp }}/test-counts.txt
-          EXPECTED_TESTS: "716"
+          EXPECTED_TESTS: "834"
         run: |
           set +e
           if [ ! -d "$RESULT_BUNDLE" ]; then
@@ -4177,7 +4177,7 @@ jobs:
           PACKAGE_STEP: ${{ steps.package.outcome }}
           TESTS_STEP: ${{ steps.tests.outcome }}
           VERIFY_STEP: ${{ steps.verify_tests.outcome }}
-          EXPECTED_TESTS: "716"
+          EXPECTED_TESTS: "834"
           CI_STATUS_TOKEN: ${{ secrets.CI_STATUS_TOKEN }}
         run: |
           set +e

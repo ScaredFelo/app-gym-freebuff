@@ -343,18 +343,24 @@ public struct AnalyticsView: View {
     /// Elimina la sesión seleccionada y sus series asociadas. Al borrar de
     /// SwiftData, los `@Query` de sesiones, series y ejercicios invalidan la
     /// vista y recalculan calendario, volumen semanal y récords personales.
+    ///
+    /// La baja pasa por `WorkoutSessionDeletionService`: la relación con la
+    /// rutina se limpia primero y, si esa lectura falla, no se borra nada. La
+    /// sesión y sus relaciones se quedan exactamente como estaban y el aviso se
+    /// muestra en la alerta existente, así que la eliminación se puede
+    /// reintentar.
     private func deletePendingSession() {
         guard let session: WorkoutSession = sessionPendingDeletion else { return }
         sessionPendingDeletion = nil
 
-        let sessionLogs: [WorkoutSetLog] = session.setsCompleted
-        for log in sessionLogs {
-            modelContext.delete(log)
-        }
-        modelContext.delete(session)
+        let outcome: WorkoutSessionDeletionService.Outcome = WorkoutSessionDeletionService.delete(
+            session: session,
+            context: modelContext,
+            operation: "eliminar la sesión"
+        )
 
-        guard PersistenceService.saveOrRollback(modelContext, operation: "eliminar la sesión") else {
-            saveErrorMessage = "No se ha podido eliminar la sesión. Vuelve a intentarlo."
+        if let message: String = outcome.message {
+            saveErrorMessage = message
             return
         }
 

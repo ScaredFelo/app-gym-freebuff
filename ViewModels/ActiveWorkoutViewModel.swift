@@ -1565,20 +1565,65 @@ public final class ActiveWorkoutViewModel: ObservableObject {
 
     /// Descarta la sesión. Devuelve `false` si el borrado no se pudo guardar,
     /// en cuyo caso la vista no debe cerrarse para no perder el entrenamiento.
+    ///
+    /// ROUTINE PREVIEW 01.2: la limpieza de las relaciones sesión ↔ rutina va
+    /// **antes** de cualquier otra mutación. Si esa lectura falla se aborta sin
+    /// tocar nada (ni el entrenamiento ni la rutina), porque borrar la sesión
+    /// dejaría una asociación huérfana y presentar la cancelación como
+    /// completada sería falso. El error se muestra por el mecanismo existente
+    /// (`saveErrorMessage`) y la operación se puede reintentar.
+    ///
+    /// ROUTINE PREVIEW 01.2.1: los efectos externos (cronómetro, descanso,
+    /// pulsaciones, Apple Salud y Live Activity) se apagan **después** de que la
+    /// baja esté en disco. Antes se apagaban antes de guardar, así que un fallo
+    /// de guardado dejaba un entrenamiento que la pantalla seguía mostrando
+    /// activo pero sin estado de ejecución. Aquí no se hace `rollback` porque el
+    /// contexto es el compartido de SwiftUI: deshacer la baja es
+    /// responsabilidad de `saveOrRollback`, que además conserva los cambios
+    /// pendientes de otras pantallas.
+    ///
+    /// - Parameter deleteLinks: limpieza de relaciones. Se inyecta en las
+    ///   pruebas para reproducir un fallo de lectura; en la app es la operación
+    ///   real.
+    /// - Parameter persist: guardado de la baja. Se inyecta en las pruebas para
+    ///   reproducir un fallo de guardado; en la app es `saveOrRollback`.
+    ///
     @discardableResult
-    public func cancelWorkout(modelContext: ModelContext) -> Bool {
-        stopRest()
-        stopStopwatch()
-        stopBPMTracking()
-        HealthKitManager.shared.stopWorkoutSession()
+    public func cancelWorkout(
+        modelContext: ModelContext,
+        deleteLinks: (UUID, ModelContext) throws -> Void = { (sessionID: UUID, context: ModelContext) throws -> Void in
+            try WorkoutSessionRoutineLinkStore.deleteLinks(forSessionID: sessionID, in: context)
+        },
+        persist: (ModelContext, String) -> Bool = { (context: ModelContext, operation: String) -> Bool in
+            return PersistenceService.saveOrRollback(context, operation: operation)
+        }
+    ) -> Bool {
+        do {
+            // La identidad de la rutina de una sesión descartada se va con ella.
+            try deleteLinks(session.id, modelContext)
+        } catch {
+            print("[Entrenamiento] No se pudieron limpiar las relaciones de la sesión \(session.id.uuidString): \(error)")
+            saveErrorMessage = "No se han podido limpiar las relaciones de la rutina de este entrenamiento. No se ha descartado nada: sigue activo. Vuelve a intentarlo."
+            return false
+        }
+
+        // Primero lo que forma parte de la misma transacción que la baja. Los
+        // efectos externos (cronómetro, descanso, pulsaciones, Apple Salud) se
+        // apagan **solo** cuando la baja ya está en disco: si el guardado falla,
+        // el entrenamiento sigue activo tal y como lo muestra la pantalla, con su
+        // estado de ejecución intacto.
         restoreOriginalStructure(modelContext: modelContext)
         modelContext.delete(session)
 
-        guard PersistenceService.saveOrRollback(modelContext, operation: "descartar el entrenamiento") else {
+        guard persist(modelContext, "descartar el entrenamiento") else {
             saveErrorMessage = "No se ha podido descartar el entrenamiento. Sigue activo: vuelve a intentarlo."
             return false
         }
 
+        stopRest()
+        stopStopwatch()
+        stopBPMTracking()
+        HealthKitManager.shared.stopWorkoutSession()
         endWorkoutActivity()
         // La sesión cancelada desaparece: recalcula racha y objetivo.
         WidgetStreakStore.refresh(modelContext: modelContext)

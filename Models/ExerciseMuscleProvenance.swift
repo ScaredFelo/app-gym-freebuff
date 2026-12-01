@@ -157,7 +157,7 @@ public enum MuscleProvenanceStore {
         for exerciseID: UUID,
         in context: ModelContext
     ) throws -> MuscleClassificationProvenance {
-        return provenance(consolidating: try fetchRows(for: exerciseID, in: context))
+        return provenance(consolidating: try rows(for: exerciseID, in: context))
     }
 
     /// Procedencia de un conjunto de ejercicios en una sola lectura. Descarta
@@ -238,7 +238,7 @@ public enum MuscleProvenanceStore {
         for exerciseID: UUID,
         in context: ModelContext
     ) throws {
-        let existing: [ExerciseMuscleProvenance] = try fetchRows(for: exerciseID, in: context)
+        let existing: [ExerciseMuscleProvenance] = try rows(for: exerciseID, in: context)
 
         guard flags.isCustomized else {
             for row in existing {
@@ -299,7 +299,14 @@ public enum MuscleProvenanceStore {
     // MARK: Interno
 
     /// Filas de un ejercicio, en el orden en que las devuelve SwiftData.
-    private static func fetchRows(
+    ///
+    /// Se expone (interno del módulo) porque la ficha del ejercicio necesita
+    /// distinguir una ausencia legítima de fila de un conflicto entre filas
+    /// contradictorias, y esa decisión no puede tomarse con el resultado ya
+    /// consolidado de `flags(for:in:)`.
+    ///
+    /// - Throws: `MuscleProvenanceError` si SwiftData no puede leer.
+    public static func rows(
         for exerciseID: UUID,
         in context: ModelContext
     ) throws -> [ExerciseMuscleProvenance] {

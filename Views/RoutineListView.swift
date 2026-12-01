@@ -41,6 +41,16 @@ private enum RoutineListSheet: Identifiable {
     }
 }
 
+/// Rutina seleccionada para la previsualización.
+///
+/// La identidad es nueva en cada selección: pulsar la misma rutina dos veces
+/// abre una hoja limpia y nunca reutiliza el contenido ni la estimación de la
+/// apertura anterior.
+private struct RoutinePreviewSelection: Identifiable {
+    let id: UUID = UUID()
+    let routine: Routine
+}
+
 // MARK: - Pantalla
 
 private struct RoutineCollectionScreen: View {
@@ -54,6 +64,11 @@ private struct RoutineCollectionScreen: View {
 
     @State private var activeSession: WorkoutSession? = nil
     @State private var selectedRoutineForWorkout: Routine? = nil
+    /// Rutina cuya previsualización está abierta.
+    @State private var routinePreview: RoutinePreviewSelection? = nil
+    /// Rutina confirmada en la previsualización. Su inicio se ejecuta al
+    /// terminar de cerrarse la hoja, nunca al abrirla.
+    @State private var routinePendingStart: Routine? = nil
     @State private var routineToEdit: Routine? = nil
     @State private var isCreatingNewRoutine = false
     @State private var isEditing = false
@@ -284,6 +299,18 @@ private struct RoutineCollectionScreen: View {
                 EditRoutineView(routine: routine, isNewRoutine: isCreatingNewRoutine)
             }
         }
+        .sheet(item: $routinePreview, onDismiss: {
+            routinePreview = nil
+            startRoutineAfterPreviewIfRequested()
+        }) { selection in
+            RoutinePreviewSheetView(
+                routine: selection.routine,
+                context: modelContext,
+                routines: routines,
+                isWorkoutActive: ActiveWorkoutStateStore.hasActiveWorkout,
+                onStart: { routinePendingStart = selection.routine }
+            )
+        }
         .sheet(item: $activeSheet, onDismiss: {
             activeSheet = nil
             if let notice = pendingSheetNotice {
@@ -416,7 +443,7 @@ private struct RoutineCollectionScreen: View {
                 routine: routine,
                 displayIndex: position,
                 isEditing: isEditing,
-                onStart: { startWorkout(with: routine) },
+                onPreview: { openRoutinePreview(for: routine) },
                 onEdit: {
                     guard !isEditing else { return }
                     isCreatingNewRoutine = false
@@ -601,24 +628,41 @@ private struct RoutineCollectionScreen: View {
         activeSession = session
     }
 
+    /// Abre la previsualización de la rutina. Es una operación de solo lectura:
+    /// no crea la sesión, no guarda nada y no cambia el estado de la rutina.
+    private func openRoutinePreview(for routine: Routine) {
+        guard !isEditing else { return }
+        routinePendingStart = nil
+        routinePreview = RoutinePreviewSelection(routine: routine)
+    }
+
+    /// El inicio se confirma dentro de la hoja y se ejecuta aquí, una vez
+    /// cerrada: nunca se abren dos pantallas modales a la vez y abrir o cerrar
+    /// la previsualización no crea ninguna sesión.
+    private func startRoutineAfterPreviewIfRequested() {
+        guard let routine: Routine = routinePendingStart else { return }
+        routinePendingStart = nil
+        startWorkout(with: routine)
+    }
+
+    /// Único punto de inicio desde una rutina. Delega en
+    /// `RoutineWorkoutStarter`, que conserva las protecciones frente a sesiones
+    /// activas y evita crear una segunda sesión con una pulsación repetida.
     private func startWorkout(with routine: Routine) {
         guard !isEditing else { return }
-        guard !ActiveWorkoutStateStore.hasActiveWorkout else {
-            saveErrorMessage = "Ya hay un entrenamiento activo. Termínalo o descártalo antes de empezar otro."
-            return
-        }
-
         routineToEdit = nil
-        let session = WorkoutSession(startDate: Date(), totalVolumeKg: 0.0, routineName: routine.name)
-        modelContext.insert(session)
 
-        guard PersistenceService.saveOrRollback(modelContext, operation: "iniciar el entrenamiento") else {
+        switch RoutineWorkoutStarter.start(routine: routine, context: modelContext) {
+        case .started(let session):
+            selectedRoutineForWorkout = routine
+            activeSession = session
+        case .blockedByActiveWorkout:
+            saveErrorMessage = "Ya hay un entrenamiento activo. Termínalo o descártalo antes de empezar otro."
+        case .statusUnavailable:
+            saveErrorMessage = "No se ha podido comprobar el estado del entrenamiento, así que no se ha iniciado ninguna sesión. Vuelve a intentarlo."
+        case .saveFailed:
             saveErrorMessage = "No se ha podido iniciar el entrenamiento. Comprueba el espacio libre del dispositivo."
-            return
         }
-
-        selectedRoutineForWorkout = routine
-        activeSession = session
     }
 
     private func createRoutine() {
@@ -980,7 +1024,8 @@ struct RoutineRowView: View {
     /// para el código técnico sin depender del `sortOrder` global.
     let displayIndex: Int
     let isEditing: Bool
-    let onStart: () -> Void
+    /// Pulsar la tarjeta abre la previsualización; no inicia el entrenamiento.
+    let onPreview: () -> Void
     let onEdit: () -> Void
     let onLongPress: () -> Void
     let canMoveUp: Bool
@@ -1119,10 +1164,10 @@ struct RoutineRowView: View {
 
             if !isEditing {
                 HStack(spacing: 5.0) {
-                    Image(systemName: "play.fill")
+                    Image(systemName: "list.bullet")
                         .font(EndfieldFont.mono(9.0, weight: .bold))
 
-                    Text("INICIAR")
+                    Text("VER PLAN")
                         .font(EndfieldFont.mono(10.0, weight: .heavy))
                         .tracking(1.0)
                 }
@@ -1138,7 +1183,7 @@ struct RoutineRowView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             guard !isEditing, !suppressNextTap else { return }
-            onStart()
+            onPreview()
         }
         .onLongPressGesture(
             minimumDuration: 0.5,
@@ -1161,8 +1206,9 @@ struct RoutineRowView: View {
         .accessibilityLabel(
             isEditing
                 ? "Editar \(routine.name)"
-                : "Iniciar entrenamiento con \(routine.name)"
+                : "Ver el plan de \(routine.name)"
         )
+        .accessibilityHint(isEditing ? "" : "Abre la previsualización antes de iniciar el entrenamiento.")
         .accessibilityAction(named: "Mover a una carpeta") {
             guard isEditing else { return }
             onRequestMove()
