@@ -407,3 +407,133 @@ final class ProgressDaySelectionTests: XCTestCase {
         XCTAssertNil(WorkoutDayCatalog.selection(on: activeDay, from: sessions))
     }
 }
+
+// MARK: - Recuperación y fatiga del deltoides
+
+/// El deltoides es un único músculo: sus tres porciones deben agruparse bajo la
+/// identidad del hombro en recuperación y fatiga, sin crear tres músculos
+/// independientes y sin perder el trabajo secundario.
+final class DeltoidRecoveryAndFatigueTests: XCTestCase {
+
+    private func generatedExercise(
+        primary: [MuscleGroup],
+        secondary: [MuscleGroup]
+    ) -> GeneratedExercise {
+        return GeneratedExercise(
+            id: UUID().uuidString,
+            name: "Ejercicio de prueba",
+            sets: 3,
+            repsMin: 8,
+            repsMax: 10,
+            restSeconds: 90,
+            isCompound: false,
+            primaryMuscles: primary,
+            secondaryMuscles: secondary,
+            equipment: .dumbbell,
+            requiresStraps: false,
+            notes: "",
+            primaryMuscleText: primary.map { $0.rawValue }.joined(separator: ", "),
+            secondaryMuscleText: secondary.map { $0.rawValue }.joined(separator: ", "),
+            unmappedMuscles: []
+        )
+    }
+
+    private func session(index: Int, name: String, exercise: GeneratedExercise) -> GeneratedSession {
+        return GeneratedSession(
+            id: "\(index)-\(name)",
+            index: index,
+            routine: .push,
+            variantSuffix: "",
+            name: name,
+            exercises: [exercise]
+        )
+    }
+
+    func testDeltoidPortionsShareOneAnalysisIdentity() {
+        for portion in MuscleGroup.deltoidSubdivisions {
+            XCTAssertEqual(
+                MuscleGroup.analysisIdentityRawValue(for: portion.rawValue),
+                MuscleGroup.shoulder.rawValue
+            )
+        }
+
+        // Los demás músculos conservan su propia identidad.
+        XCTAssertEqual(
+            MuscleGroup.analysisIdentityRawValue(for: MuscleGroup.chest.rawValue),
+            MuscleGroup.chest.rawValue
+        )
+        // Un valor sin equivalencia no se pierde.
+        XCTAssertEqual(MuscleGroup.analysisIdentityRawValue(for: "Serrato"), "Serrato")
+    }
+
+    func testRecoveryTreatsTheThreePortionsAsOneMuscle() {
+        let first: GeneratedSession = session(
+            index: 0,
+            name: "PUSH A",
+            exercise: generatedExercise(primary: [.deltoidAnterior], secondary: [])
+        )
+        let second: GeneratedSession = session(
+            index: 1,
+            name: "PUSH B",
+            exercise: generatedExercise(primary: [.deltoidLateral], secondary: [])
+        )
+
+        let notices: [RoutineNotice] = RecoveryAnalysisService.analyze(sessions: [first, second])
+
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(notices.first?.muscleGroups, [MuscleGroup.shoulder.shortName])
+    }
+
+    func testFatigueGroupsThePortionsAsOnePrimaryMuscle() {
+        let first: GeneratedSession = session(
+            index: 0,
+            name: "PUSH A",
+            exercise: generatedExercise(primary: [.deltoidPosterior], secondary: [])
+        )
+        let second: GeneratedSession = session(
+            index: 1,
+            name: "PUSH B",
+            exercise: generatedExercise(primary: [.deltoidLateral], secondary: [])
+        )
+
+        let notices: [RoutineNotice] = FatigueAnalysisService.analyze(sessions: [first, second])
+        let reason: String = notices.first?.reason ?? ""
+
+        XCTAssertTrue(reason.contains("\(MuscleGroup.shoulder.shortName) 2"), reason)
+        XCTAssertFalse(reason.contains("Deltoides posterior 1"), reason)
+        XCTAssertFalse(reason.contains("Deltoides lateral 1"), reason)
+    }
+
+    func testSecondaryShoulderFeedsTheGeneralShoulderHistory() {
+        let workout: GeneratedSession = session(
+            index: 0,
+            name: "PUSH",
+            exercise: generatedExercise(primary: [.chest], secondary: [.shoulder])
+        )
+
+        let notices: [RoutineNotice] = FatigueAnalysisService.analyze(sessions: [workout], weekdays: [0])
+        let reason: String = notices.first?.reason ?? ""
+
+        XCTAssertTrue(reason.contains("músculo secundario: \(MuscleGroup.shoulder.shortName) 1"), reason)
+    }
+
+    func testOtherMusclesKeepTheirOwnCounts() {
+        let first: GeneratedSession = session(
+            index: 0,
+            name: "PUSH",
+            exercise: generatedExercise(primary: [.chest], secondary: [])
+        )
+        let second: GeneratedSession = session(
+            index: 1,
+            name: "PULL",
+            exercise: generatedExercise(primary: [.lats], secondary: [])
+        )
+
+        let notices: [RoutineNotice] = FatigueAnalysisService.analyze(sessions: [first, second])
+        let reason: String = notices.first?.reason ?? ""
+
+        XCTAssertTrue(reason.contains("\(MuscleGroup.chest.shortName) 1"), reason)
+        XCTAssertTrue(reason.contains("\(MuscleGroup.lats.shortName) 1"), reason)
+        XCTAssertFalse(reason.contains(MuscleGroup.shoulder.shortName), reason)
+    }
+}

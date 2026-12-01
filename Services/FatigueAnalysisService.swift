@@ -23,7 +23,10 @@ enum FatigueAnalysisService {
         var occurrences: [String: [Int]] = [:]
         for session in sessions {
             for muscle in session.primaryMuscleNames {
-                occurrences[muscle, default: []].append(session.index)
+                // El deltoides es un único músculo: cualquier porción cuenta
+                // como trabajo del hombro completo.
+                let identity: String = MuscleGroup.analysisIdentityRawValue(for: muscle)
+                occurrences[identity, default: []].append(session.index)
             }
         }
 
@@ -115,10 +118,10 @@ enum FatigueAnalysisService {
 
         for session in sessions {
             for muscle in session.primaryMuscleNames {
-                primaryCounts[muscle, default: 0] += 1
+                primaryCounts[MuscleGroup.analysisIdentityRawValue(for: muscle), default: 0] += 1
             }
             for muscle in secondaryMuscleNames(session) {
-                secondaryCounts[muscle, default: 0] += 1
+                secondaryCounts[MuscleGroup.analysisIdentityRawValue(for: muscle), default: 0] += 1
             }
         }
 

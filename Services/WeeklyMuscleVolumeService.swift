@@ -20,6 +20,35 @@ struct MuscleSetVolume: Equatable {
 
 // MARK: - Resumen semanal
 
+/// Volumen del hombro repartido en las cuatro categorías de su fila en
+/// Progreso. Es un único músculo: la suma de las cuatro es el volumen total del
+/// hombro.
+struct ShoulderDeltoidVolume: Equatable {
+    /// Series de la porción clavicular.
+    var anteriorSets: Int = 0
+    /// Series de la porción acromial.
+    var lateralSets: Int = 0
+    /// Series de la porción espinal.
+    var posteriorSets: Int = 0
+    /// Series en las que el hombro participa como músculo secundario. Se
+    /// registran bajo la identidad general porque no se asigna una porción
+    /// artificial al trabajo secundario.
+    var secondarySets: Int = 0
+
+    var totalSets: Int {
+        return max(0, anteriorSets)
+            + max(0, lateralSets)
+            + max(0, posteriorSets)
+            + max(0, secondarySets)
+    }
+
+    var segments: [Int] {
+        return [max(0, anteriorSets), max(0, lateralSets), max(0, posteriorSets), max(0, secondarySets)]
+    }
+
+    static let zero: ShoulderDeltoidVolume = ShoulderDeltoidVolume()
+}
+
 /// Foto de la semana analizada: series por grupo muscular y minutos de cardio.
 /// El cardio se mide en minutos y nunca suma series.
 struct WeeklyMuscleVolumeSummary: Equatable {
@@ -30,14 +59,37 @@ struct WeeklyMuscleVolumeSummary: Equatable {
         return sets[group] ?? .zero
     }
 
-    /// Escala compartida de las barras: el mayor volumen combinado (objetivo +
-    /// secundarias) de los grupos mostrados. Cero cuando la semana no tiene
-    /// ninguna serie completada. El cardio queda fuera porque se mide en
-    /// minutos, no en series.
+    /// Volumen del hombro como músculo único: tres porciones principales y el
+    /// trabajo secundario bajo la identidad general.
+    var shoulderVolume: ShoulderDeltoidVolume {
+        return ShoulderDeltoidVolume(
+            anteriorSets: volume(for: .deltoidAnterior).primarySets,
+            lateralSets: volume(for: .deltoidLateral).primarySets,
+            posteriorSets: volume(for: .deltoidPosterior).primarySets,
+            // El catálogo oficial nunca usa la identidad general como
+            // principal, pero un ejercicio atípico sí podría: su trabajo se
+            // suma aquí para no perder la serie ni contarla dos veces.
+            secondarySets: volume(for: .shoulder).primarySets + volume(for: .shoulder).secondarySets
+        )
+    }
+
+    /// Series de una fila de la gráfica. La fila de hombro suma sus cuatro
+    /// categorías; el resto de filas mantiene objetivo + secundarias.
+    func rowTotalSets(for group: MuscleGroup) -> Int {
+        if group == .shoulder {
+            return shoulderVolume.totalSets
+        }
+        return volume(for: group).totalSets
+    }
+
+    /// Escala compartida de las barras: el mayor volumen combinado de una fila
+    /// de la semana. Para el hombro cuenta la suma de sus cuatro categorías.
+    /// Cero cuando la semana no tiene ninguna serie completada. El cardio queda
+    /// fuera porque se mide en minutos, no en series.
     var maxTotalSets: Int {
         var maximum: Int = 0
-        for (group, volume) in sets where group != .cardio {
-            maximum = max(maximum, volume.totalSets)
+        for group in MuscleGroup.progressRows where group != .cardio {
+            maximum = max(maximum, rowTotalSets(for: group))
         }
         return maximum
     }
@@ -56,8 +108,18 @@ enum WeeklyMuscleVolumeService {
     /// Ventana móvil de la gráfica: los últimos 7 días, igual que antes.
     static let window: TimeInterval = 7.0 * 86400.0
 
+    /// - Parameters:
+    ///   - sessions: sesiones ya cargadas por la vista.
+    ///   - provenance: marcas de procedencia por `Exercise.id`. Es obligatoria:
+    ///     omitirla haría que una lista vacía elegida a mano se leyera como una
+    ///     lista sin clasificar y el músculo volvería a sumar volumen. Solo es
+    ///     correcta una lista vacía cuando el cálculo se hace sobre datos sin
+    ///     filas de procedencia (ejercicios nuevos no persistidos o fixtures de
+    ///     prueba), y debe pasarse explícitamente.
+    ///   - referenceDate: final de la ventana móvil de 7 días.
     static func summary(
         sessions: [WorkoutSession],
+        provenance: [UUID: MuscleClassificationProvenance],
         referenceDate: Date = Date()
     ) -> WeeklyMuscleVolumeSummary {
         let windowStart: Date = referenceDate.addingTimeInterval(-window)
@@ -84,7 +146,10 @@ enum WeeklyMuscleVolumeService {
                 if let cached: ResolvedExerciseInfo = resolvedCache[exercise.id] {
                     info = cached
                 } else {
-                    let resolved: ResolvedExerciseInfo = ExerciseKnowledgeService.resolvedInfo(for: exercise)
+                    let resolved: ResolvedExerciseInfo = ExerciseKnowledgeService.resolvedInfo(
+                        for: exercise,
+                        provenance: provenance[exercise.id] ?? .none
+                    )
                     resolvedCache[exercise.id] = resolved
                     info = resolved
                 }
@@ -107,9 +172,16 @@ enum WeeklyMuscleVolumeService {
                     summary.sets[muscle, default: MuscleSetVolume()].primarySets += 1
                 }
 
+                // El hombro se registra una sola vez: si ya participa como
+                // principal mediante una porción, no vuelve a sumar como
+                // secundario. La comparación es por identidad anatómica, así
+                // que no depende de nombres localizados.
+                let primaryIdentities: Set<MuscleGroup> = Set(info.primaryMuscles.map { (muscle: MuscleGroup) -> MuscleGroup in
+                    return muscle.anatomicalGroup
+                })
                 var countedSecondary: Set<MuscleGroup> = []
                 for muscle in info.secondaryMuscles {
-                    guard !info.primaryMuscles.contains(muscle) else { continue }
+                    guard !primaryIdentities.contains(muscle.anatomicalGroup) else { continue }
                     guard countedSecondary.insert(muscle).inserted else { continue }
                     summary.sets[muscle, default: MuscleSetVolume()].secondarySets += 1
                 }
@@ -249,5 +321,115 @@ enum WeeklyMuscleVolumeLabelLayout {
     private static func clamp(_ offset: CGFloat, labelWidth: CGFloat, available: CGFloat) -> CGFloat {
         let limit: CGFloat = max(available - labelWidth, 0.0)
         return min(max(offset, 0.0), limit)
+    }
+}
+
+// MARK: - Filas con varias categorías
+
+/// Anchuras de una fila con varias categorías (la fila de hombro usa cuatro).
+/// Todos los segmentos se miden con el mismo máximo global y la suma nunca
+/// desborda la pista disponible.
+struct WeeklyMuscleVolumeSegmentedWidths: Equatable {
+    let segmentWidths: [CGFloat]
+
+    var total: CGFloat {
+        return segmentWidths.reduce(0.0) { (partial: CGFloat, width: CGFloat) -> CGFloat in
+            return partial + max(width, 0.0)
+        }
+    }
+
+    static let zero: WeeklyMuscleVolumeSegmentedWidths = WeeklyMuscleVolumeSegmentedWidths(segmentWidths: [])
+
+    static func widths(
+        available: CGFloat,
+        values: [Int],
+        maxTotalSets: Int
+    ) -> WeeklyMuscleVolumeSegmentedWidths {
+        guard available.isFinite else { return .zero }
+        let usable: CGFloat = max(available, 0.0)
+        guard usable > 0.0, maxTotalSets > 0, !values.isEmpty else { return .zero }
+
+        let scale: CGFloat = CGFloat(maxTotalSets)
+        var remaining: CGFloat = usable
+        var widths: [CGFloat] = []
+
+        for value in values {
+            let proportional: CGFloat = usable * CGFloat(max(value, 0)) / scale
+            let width: CGFloat = max(min(proportional, remaining), 0.0)
+            widths.append(width)
+            remaining = max(remaining - width, 0.0)
+        }
+
+        return WeeklyMuscleVolumeSegmentedWidths(segmentWidths: widths)
+    }
+}
+
+/// Posición de un número dentro de una fila segmentada.
+struct WeeklyMuscleVolumeSegmentLabel: Equatable {
+    let index: Int
+    let offset: CGFloat
+    let isInside: Bool
+}
+
+/// Coloca los números de una fila con varias categorías. Cada segmento conserva
+/// su anchura real: si el número no cabe dentro, se dibuja justo después del
+/// final de la barra sin solaparse con los anteriores.
+enum WeeklyMuscleVolumeSegmentLabelLayout {
+
+    static func labels(
+        available: CGFloat,
+        widths: [CGFloat],
+        values: [Int],
+        unitSuffix: String = ""
+    ) -> [WeeklyMuscleVolumeSegmentLabel] {
+        guard available.isFinite else { return [] }
+        let usable: CGFloat = max(available, 0.0)
+        guard usable > 0.0, !values.isEmpty, widths.count == values.count else { return [] }
+
+        var segmentStarts: [CGFloat] = []
+        var cursor: CGFloat = 0.0
+        for width in widths {
+            segmentStarts.append(cursor)
+            cursor += max(width, 0.0)
+        }
+
+        var labels: [WeeklyMuscleVolumeSegmentLabel] = []
+        var occupiedEnd: CGFloat = 0.0
+        var hasOccupied: Bool = false
+
+        for (index, value) in values.enumerated() where value > 0 {
+            let suffix: String = index == 0 ? unitSuffix : ""
+            let textWidth: CGFloat = WeeklyMuscleVolumeLabelLayout.labelWidth(for: value, unitSuffix: suffix)
+            let segmentWidth: CGFloat = max(widths[index], 0.0)
+            let segmentStart: CGFloat = segmentStarts[index]
+            let segmentEnd: CGFloat = segmentStart + segmentWidth
+
+            let fitsInside: Bool = segmentWidth >= textWidth + WeeklyMuscleVolumeLabelLayout.inset
+            let freeForInside: Bool = !hasOccupied
+                || segmentStart + WeeklyMuscleVolumeLabelLayout.inset
+                    >= occupiedEnd + WeeklyMuscleVolumeLabelLayout.gap
+
+            if fitsInside && freeForInside {
+                let offset: CGFloat = segmentStart + WeeklyMuscleVolumeLabelLayout.inset
+                labels.append(WeeklyMuscleVolumeSegmentLabel(index: index, offset: offset, isInside: true))
+                occupiedEnd = offset + textWidth
+                hasOccupied = true
+                continue
+            }
+
+            var offset: CGFloat = segmentEnd + WeeklyMuscleVolumeLabelLayout.gap
+            if hasOccupied {
+                offset = max(offset, occupiedEnd + WeeklyMuscleVolumeLabelLayout.gap)
+            }
+            let limit: CGFloat = max(usable - textWidth, 0.0)
+            let clamped: CGFloat = min(max(offset, 0.0), limit)
+            let inside: Bool = fitsInside && clamped + textWidth <= segmentEnd + 0.5
+
+            labels.append(WeeklyMuscleVolumeSegmentLabel(index: index, offset: clamped, isInside: inside))
+            occupiedEnd = clamped + textWidth
+            hasOccupied = true
+        }
+
+        return labels
     }
 }

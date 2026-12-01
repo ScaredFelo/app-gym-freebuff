@@ -5,10 +5,21 @@ import Foundation
 /// secundario) en la otra.
 enum MuscleOverlapAnalyzer {
     static func sharedMuscles(between first: GeneratedSession, and second: GeneratedSession) -> [String] {
-        let firstPrimary: Set<String> = Set(first.primaryMuscleNames)
-        let firstAll: Set<String> = Set(first.muscleNames)
-        let secondPrimary: Set<String> = Set(second.primaryMuscleNames)
-        let secondAll: Set<String> = Set(second.muscleNames)
+        // Las tres porciones del deltoides comparten la identidad del hombro:
+        // el trabajo anterior de una sesión y el lateral de la siguiente son el
+        // mismo músculo para el análisis de recuperación.
+        let firstPrimary: Set<String> = Set(first.primaryMuscleNames.map { (raw: String) -> String in
+            return MuscleGroup.analysisIdentityRawValue(for: raw)
+        })
+        let firstAll: Set<String> = Set(first.muscleNames.map { (raw: String) -> String in
+            return MuscleGroup.analysisIdentityRawValue(for: raw)
+        })
+        let secondPrimary: Set<String> = Set(second.primaryMuscleNames.map { (raw: String) -> String in
+            return MuscleGroup.analysisIdentityRawValue(for: raw)
+        })
+        let secondAll: Set<String> = Set(second.muscleNames.map { (raw: String) -> String in
+            return MuscleGroup.analysisIdentityRawValue(for: raw)
+        })
 
         let shared: Set<String> = firstPrimary
             .intersection(secondAll)

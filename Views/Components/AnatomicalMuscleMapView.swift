@@ -66,6 +66,89 @@ enum MuscleHighlightRole {
     }
 }
 
+// MARK: - Resolución del rol de iluminación
+
+/// Decide qué formas del mapa se iluminan a partir de la clasificación del
+/// ejercicio. Es una función pura: no depende del renderizado de SwiftUI, así
+/// que la selección muscular se puede comprobar en las pruebas.
+enum MuscleHighlightResolver {
+    static func role(
+        for shapeMuscle: MuscleGroup,
+        primaryMuscles: [MuscleGroup],
+        secondaryMuscles: [MuscleGroup]
+    ) -> MuscleHighlightRole {
+        let primary: [MuscleGroup] = MuscleGroup.normalizedPrimaryList(primaryMuscles)
+        let secondary: [MuscleGroup] = MuscleGroup.normalizedSecondaryList(
+            secondaryMuscles,
+            excluding: primary
+        )
+
+        if shapeMuscle.isShoulder {
+            // Una porción del deltoides solo se ilumina cuando es exactamente la
+            // principal: trabajar el deltoides anterior no ilumina el lateral
+            // ni el posterior.
+            if primary.contains(where: { (muscle: MuscleGroup) -> Bool in
+                return muscle.isDeltoidSubdivision
+            }) {
+                return primary.contains(shapeMuscle) ? .primary : .inactive
+            }
+            // La identidad general del hombro ilumina el músculo completo, sin
+            // inventar una porción secundaria.
+            if primary.contains(.shoulder) {
+                return .primary
+            }
+            if secondary.contains(.shoulder) {
+                return .secondary
+            }
+            return .inactive
+        }
+
+        if primary.contains(shapeMuscle) {
+            return .primary
+        }
+        if secondary.contains(shapeMuscle) {
+            return .secondary
+        }
+        return .inactive
+    }
+}
+
+// MARK: - Geometría del deltoides lateral
+
+/// Contorno lateral (porción acromial) del deltoides. Es una forma
+/// independiente de las regiones anterior y posterior y se dibuja en las dos
+/// vistas del mapa (frontal y posterior) con la misma identidad muscular.
+enum DeltoidMapGeometry {
+    /// Contorno del hombro izquierdo en coordenadas normalizadas (0...1)
+    /// dentro de su rectángulo. La concavidad mira al centro del cuerpo.
+    static let lateralDeltoidUnitPoints: [CGPoint] = [
+        CGPoint(x: 1.00, y: 0.04),
+        CGPoint(x: 0.55, y: 0.00),
+        CGPoint(x: 0.10, y: 0.18),
+        CGPoint(x: 0.00, y: 0.48),
+        CGPoint(x: 0.12, y: 0.82),
+        CGPoint(x: 0.55, y: 1.00),
+        CGPoint(x: 1.00, y: 0.96),
+        CGPoint(x: 0.66, y: 0.50)
+    ]
+
+    /// Rectángulo del contorno lateral en el espacio de 120 x 240 puntos. Se
+    /// apoya en el borde exterior del hombro, fuera de la región anterior.
+    static func lateralDeltoidRect(mirrored: Bool) -> CGRect {
+        let x: CGFloat = mirrored ? 95.0 : 17.0
+        return CGRect(x: x, y: 41.0, width: 8.0, height: 22.0)
+    }
+
+    /// El mismo contorno para el hombro derecho: se refleja el eje horizontal.
+    /// Las dos formas representan la misma subdivisión, no dos músculos.
+    static func lateralDeltoidPoints(mirrored: Bool) -> [CGPoint] {
+        guard mirrored else { return lateralDeltoidUnitPoints }
+        return lateralDeltoidUnitPoints.map { (point: CGPoint) -> CGPoint in
+            return CGPoint(x: 1.0 - point.x, y: point.y)
+        }
+    }
+}
+
 // MARK: - Formas anatómicas
 
 /// Tipos de forma usados por los músculos del mapa.
@@ -221,10 +304,14 @@ struct FrontHumanSilhouetteView: View {
     }
 
     static let muscleItems: [AnatomicalMuscleItem] = [
+        // Contorno lateral del hombro (porción acromial). Se dibuja antes que
+        // las regiones anterior y posterior para integrarse en la silueta.
+        AnatomicalMuscleItem(id: "lateral-delt-l", muscle: .deltoidLateral, kind: .polygon(points: DeltoidMapGeometry.lateralDeltoidPoints(mirrored: false)), rect: DeltoidMapGeometry.lateralDeltoidRect(mirrored: false), rotationDegrees: 0.0),
+        AnatomicalMuscleItem(id: "lateral-delt-r", muscle: .deltoidLateral, kind: .polygon(points: DeltoidMapGeometry.lateralDeltoidPoints(mirrored: true)), rect: DeltoidMapGeometry.lateralDeltoidRect(mirrored: true), rotationDegrees: 0.0),
         AnatomicalMuscleItem(id: "chest-l", muscle: .chest, kind: .roundedRect(cornerRadius: 8.0), rect: CGRect(x: 33.0, y: 48.0, width: 24.0, height: 22.0), rotationDegrees: 0.0),
         AnatomicalMuscleItem(id: "chest-r", muscle: .chest, kind: .roundedRect(cornerRadius: 8.0), rect: CGRect(x: 63.0, y: 48.0, width: 24.0, height: 22.0), rotationDegrees: 0.0),
-        AnatomicalMuscleItem(id: "delt-l", muscle: .frontShoulders, kind: .ellipse, rect: CGRect(x: 24.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
-        AnatomicalMuscleItem(id: "delt-r", muscle: .frontShoulders, kind: .ellipse, rect: CGRect(x: 74.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
+        AnatomicalMuscleItem(id: "delt-l", muscle: .deltoidAnterior, kind: .ellipse, rect: CGRect(x: 24.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
+        AnatomicalMuscleItem(id: "delt-r", muscle: .deltoidAnterior, kind: .ellipse, rect: CGRect(x: 74.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
         AnatomicalMuscleItem(id: "biceps-l", muscle: .biceps, kind: .capsule, rect: CGRect(x: 18.0, y: 62.0, width: 13.0, height: 30.0), rotationDegrees: 8.0),
         AnatomicalMuscleItem(id: "biceps-r", muscle: .biceps, kind: .capsule, rect: CGRect(x: 89.0, y: 62.0, width: 13.0, height: 30.0), rotationDegrees: -8.0),
         AnatomicalMuscleItem(id: "forearm-l", muscle: .forearms, kind: .capsule, rect: CGRect(x: 10.0, y: 94.0, width: 12.0, height: 34.0), rotationDegrees: 5.0),
@@ -288,8 +375,12 @@ struct BackHumanSilhouetteView: View {
 
     static let muscleItems: [AnatomicalMuscleItem] = [
         AnatomicalMuscleItem(id: "trapezius", muscle: .upperBack, kind: .polygon(points: trapeziusPoints), rect: CGRect(x: 42.0, y: 44.0, width: 36.0, height: 32.0), rotationDegrees: 0.0),
-        AnatomicalMuscleItem(id: "rear-delt-l", muscle: .rearShoulders, kind: .ellipse, rect: CGRect(x: 24.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
-        AnatomicalMuscleItem(id: "rear-delt-r", muscle: .rearShoulders, kind: .ellipse, rect: CGRect(x: 74.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
+        // Contorno lateral del hombro en la vista posterior: la misma
+        // subdivisión que en la vista anterior.
+        AnatomicalMuscleItem(id: "lateral-delt-l", muscle: .deltoidLateral, kind: .polygon(points: DeltoidMapGeometry.lateralDeltoidPoints(mirrored: false)), rect: DeltoidMapGeometry.lateralDeltoidRect(mirrored: false), rotationDegrees: 0.0),
+        AnatomicalMuscleItem(id: "lateral-delt-r", muscle: .deltoidLateral, kind: .polygon(points: DeltoidMapGeometry.lateralDeltoidPoints(mirrored: true)), rect: DeltoidMapGeometry.lateralDeltoidRect(mirrored: true), rotationDegrees: 0.0),
+        AnatomicalMuscleItem(id: "rear-delt-l", muscle: .deltoidPosterior, kind: .ellipse, rect: CGRect(x: 24.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
+        AnatomicalMuscleItem(id: "rear-delt-r", muscle: .deltoidPosterior, kind: .ellipse, rect: CGRect(x: 74.0, y: 42.0, width: 22.0, height: 20.0), rotationDegrees: 0.0),
         AnatomicalMuscleItem(id: "lat-l", muscle: .lats, kind: .polygon(points: latLeftPoints), rect: CGRect(x: 32.0, y: 68.0, width: 28.0, height: 52.0), rotationDegrees: 0.0),
         AnatomicalMuscleItem(id: "lat-r", muscle: .lats, kind: .polygon(points: latRightPoints), rect: CGRect(x: 60.0, y: 68.0, width: 28.0, height: 52.0), rotationDegrees: 0.0),
         AnatomicalMuscleItem(id: "triceps-l", muscle: .triceps, kind: .capsule, rect: CGRect(x: 18.0, y: 64.0, width: 13.0, height: 32.0), rotationDegrees: 8.0),
@@ -311,11 +402,14 @@ struct MuscleMapLegendView: View {
     let secondaryMuscles: [MuscleGroup]
 
     private var highlightedMuscles: [MuscleGroup] {
-        var result: [MuscleGroup] = []
-        for muscle in primaryMuscles where !result.contains(muscle) {
-            result.append(muscle)
-        }
-        for muscle in secondaryMuscles where !result.contains(muscle) {
+        let primary: [MuscleGroup] = MuscleGroup.normalizedPrimaryList(primaryMuscles)
+        let secondary: [MuscleGroup] = MuscleGroup.normalizedSecondaryList(
+            secondaryMuscles,
+            excluding: primary
+        )
+
+        var result: [MuscleGroup] = primary
+        for muscle in secondary where !result.contains(muscle) {
             result.append(muscle)
         }
         return result
@@ -350,7 +444,11 @@ struct MuscleMapLegendView: View {
             if index > 0 {
                 output = output + Text("  /  ").foregroundStyle(Color.white.opacity(0.20))
             }
-            let role: MuscleHighlightRole = primaryMuscles.contains(muscle) ? .primary : .secondary
+            let role: MuscleHighlightRole = MuscleHighlightResolver.role(
+                for: muscle,
+                primaryMuscles: primaryMuscles,
+                secondaryMuscles: secondaryMuscles
+            )
             output = output + Text(muscle.shortName.uppercased()).foregroundStyle(role.legendColor)
         }
         return output
@@ -434,12 +532,10 @@ struct AnatomicalMuscleMapView: View {
     }
 
     private func highlightRole(for muscle: MuscleGroup) -> MuscleHighlightRole {
-        if primaryMuscles.contains(muscle) {
-            return .primary
-        }
-        if secondaryMuscles.contains(muscle) {
-            return .secondary
-        }
-        return .inactive
+        return MuscleHighlightResolver.role(
+            for: muscle,
+            primaryMuscles: primaryMuscles,
+            secondaryMuscles: secondaryMuscles
+        )
     }
 }

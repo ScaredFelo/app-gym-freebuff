@@ -116,12 +116,35 @@ enum AppSchemaV6: VersionedSchema {
     }
 }
 
+/// Versión 7: añade la procedencia de cada lista muscular.
+///
+/// Se guarda en una **entidad nueva** (`ExerciseMuscleProvenance`) y no como
+/// dos columnas de `Exercise`: las versiones de esquema de este proyecto
+/// comparten las clases vivas, así que añadir campos a `Exercise` cambiaría a
+/// la vez el checksum de `AppSchemaV1`, `V5` y `V6` y el contenedor no podría
+/// distinguir la versión nueva (mismo problema que documenta el plan más
+/// abajo). Como `AssistedWeekPlan` (V5) y `RoutineFolder` (V6), este paso solo
+/// añade una tabla: la de ejercicios de una instalación existente no cambia y
+/// ninguna regla `deleteRule` puede arrastrar rutinas ni historial.
+///
+/// La fila se identifica por `Exercise.id`, que ya es estable y sobrevive a
+/// las migraciones del catálogo y a las copias de seguridad.
+enum AppSchemaV7: VersionedSchema {
+    static var versionIdentifier: Schema.Version { Schema.Version(7, 0, 0) }
+
+    static var models: [any PersistentModel.Type] {
+        AppSchemaV6.models + [ExerciseMuscleProvenance.self]
+    }
+}
+
 /// Plan de migración de SwiftData.
 ///
 /// Solo se registran las etapas que cambian de verdad la forma del esquema:
 ///
 /// - `AppSchemaV1 -> AppSchemaV5`: añade la entidad `AssistedWeekPlan`.
 /// - `AppSchemaV5 -> AppSchemaV6`: añade la entidad `RoutineFolder`.
+/// - `AppSchemaV6 -> AppSchemaV7`: añade la entidad
+///   `ExerciseMuscleProvenance` (procedencia de las listas musculares).
 ///
 /// `AppSchemaV2`, `AppSchemaV3` y `AppSchemaV4` siguen definidas (las usan los
 /// tests y documentan qué revisión introdujo cada campo), pero **no** llevan
@@ -140,12 +163,13 @@ enum AppSchemaV6: VersionedSchema {
 /// repetido impide abrir el contenedor.
 enum AppMigrationPlan: SchemaMigrationPlan {
     static var schemas: [any VersionedSchema.Type] {
-        [AppSchemaV1.self, AppSchemaV5.self, AppSchemaV6.self]
+        [AppSchemaV1.self, AppSchemaV5.self, AppSchemaV6.self, AppSchemaV7.self]
     }
     static var stages: [MigrationStage] {
         [
             .lightweight(fromVersion: AppSchemaV1.self, toVersion: AppSchemaV5.self),
-            .lightweight(fromVersion: AppSchemaV5.self, toVersion: AppSchemaV6.self)
+            .lightweight(fromVersion: AppSchemaV5.self, toVersion: AppSchemaV6.self),
+            .lightweight(fromVersion: AppSchemaV6.self, toVersion: AppSchemaV7.self)
         ]
     }
 }
@@ -256,7 +280,7 @@ enum StoreBootstrap {
     /// persistencia y migración siguen pasando su propio `storeURL` y, por
     /// tanto, siguen usando disco exactamente igual que antes.
     static func makeContainer(storeURL: URL? = nil) -> Outcome {
-        let schema = Schema(versionedSchema: AppSchemaV6.self)
+        let schema = Schema(versionedSchema: AppSchemaV7.self)
         let opensTemporaryStoreForTestHost: Bool = storeURL == nil && TestEnvironment.isTestHost
 
         do {
@@ -336,6 +360,9 @@ struct AppGymApp: App {
     /// Recibe los archivos `.appgymroutine` abiertos desde otras apps.
     @StateObject private var importCoordinator = RoutineImportCoordinator.shared
     @State private var didRunLaunchTasks = false
+    /// Aviso de la unificación de duplicados: conflictos de clasificación
+    /// muscular o fallo técnico. `nil` cuando no hay nada que contar.
+    @State private var mergeNotice: ExerciseDuplicateService.DuplicateMergeNotice? = nil
     /// Se lee al arrancar; el flujo de onboarding lo pone a `true` solo cuando
     /// el guardado final ha terminado correctamente.
     @State private var isOnboardingCompleted: Bool = UserSettingsManager.isOnboardingCompleted
@@ -371,6 +398,33 @@ struct AppGymApp: App {
                 }
             }
             .environmentObject(bpmManager)
+            // El aviso de unificación no bloquea la app: se puede cerrar y
+            // deja los ejercicios en conflicto intactos para revisarlos.
+            .alert(
+                mergeNotice?.title ?? "",
+                isPresented: Binding(
+                    get: { mergeNotice != nil },
+                    set: { (isPresented: Bool) in
+                        if !isPresented { mergeNotice = nil }
+                    }
+                ),
+                presenting: mergeNotice
+            ) { (notice: ExerciseDuplicateService.DuplicateMergeNotice) in
+                if notice.hasConflicts {
+                    Button("COMPROBAR DE NUEVO") {
+                        mergeNotice = nil
+                        // Las correcciones manuales de la ficha ya están
+                        // persistidas: no se guarda aquí el contexto compartido
+                        // para no confirmar ediciones ajenas en curso.
+                        unifyDuplicateExercises(container: container, persistingPendingChanges: false)
+                    }
+                }
+                Button("ENTENDIDO", role: .cancel) {
+                    mergeNotice = nil
+                }
+            } message: { (notice: ExerciseDuplicateService.DuplicateMergeNotice) in
+                Text(notice.message)
+            }
         }
         .onAppear {
             runLaunchTasksOnce(container: container)
@@ -456,11 +510,25 @@ struct AppGymApp: App {
 
         let context = container.mainContext
         MockDataGenerator.seedIfNeeded(context: context)
-        ExerciseKnowledgeService.migrateExistingExercisesIfNeeded(context: context)
+
+        // Las migraciones abren su propio contexto y solo ven lo que ya está
+        // persistido: el sembrado tiene que estar guardado para que lo
+        // encuentren. `seedIfNeeded` guarda por su cuenta; si ese guardado
+        // falló se reintenta aquí y, mientras no se pueda persistir, no se
+        // migra nada (las banderas quedan sin marcar y se reintenta en el
+        // próximo arranque).
+        let seedPersisted: Bool = !context.hasChanges
+            || PersistenceService.save(context, operation: "completar el sembrado del catálogo")
+        if seedPersisted {
+            // Procedencia → v1 → v2 (v2 solo si la v1 ha quedado guardada). El
+            // deltoides lateral debe llegar también a los ejercicios ya
+            // guardados antes de alinear straps y catálogo.
+            ExerciseKnowledgeService.runCatalogMigrationsIfNeeded(container: container)
+        }
         ExerciseKnowledgeService.alignStrapsWithKnowledgeIfNeeded(context: context)
         MockDataGenerator.seedMissingCatalogExercisesIfNeeded(context: context)
         MockDataGenerator.seedCardioAndIsometricExercisesIfNeeded(context: context)
-        ExerciseDuplicateService.mergeIfNeeded(context: context)
+        unifyDuplicateExercises(container: container)
         MockDataGenerator.applyRoutineTableUpdateIfNeeded(context: context)
         MockDataGenerator.classifyLegacyRoutineSourcesIfNeeded(context: context)
         // Va después de la tabla base para que sus definiciones antiguas no
@@ -475,6 +543,33 @@ struct AppGymApp: App {
         )
 
         WidgetStreakStore.refresh(modelContext: context)
+    }
+
+    /// Ejecuta la unificación de duplicados y deja su informe en la interfaz.
+    ///
+    /// La fusión usa un contexto propio, así que primero se persiste lo que el
+    /// arranque tenga pendiente en el contexto compartido: de lo contrario no
+    /// vería los ejercicios recién sembrados y podría marcar la bandera sin
+    /// haberlos considerado. El contexto compartido no se descarta nunca: si el
+    /// guardado previo falla, la unificación no se ejecuta y se informa.
+    private func unifyDuplicateExercises(
+        container: ModelContainer,
+        persistingPendingChanges: Bool = true
+    ) {
+        if persistingPendingChanges {
+            let context: ModelContext = container.mainContext
+            let pendingPersisted: Bool = !context.hasChanges
+                || PersistenceService.save(context, operation: "preparar la unificación de ejercicios")
+
+            guard pendingPersisted else {
+                var report: ExerciseDuplicateService.DuplicateMergeReport = ExerciseDuplicateService.DuplicateMergeReport()
+                report.failure = "No se pudieron guardar los cambios pendientes del catálogo de ejercicios."
+                mergeNotice = report.notice
+                return
+            }
+        }
+
+        mergeNotice = ExerciseDuplicateService.mergeIfNeeded(container: container).notice
     }
 }
 

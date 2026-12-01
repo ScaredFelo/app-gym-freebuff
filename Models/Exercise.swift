@@ -134,21 +134,38 @@ public final class Exercise {
     /// Los músculos principales mantienen sincronizado el grupo muscular
     /// objetivo (el primero de la lista) con el que se filtran y agrupan los
     /// ejercicios en toda la app.
+    ///
+    /// La lista se normaliza al leer y al escribir: como máximo una porción del
+    /// deltoides por ejercicio, para que una serie no se cuente dos veces. Los
+    /// valores antiguos (`"Deltoides anterior / lateral"`) se traducen a la
+    /// estructura nueva sin cambiar el identificador del ejercicio.
     @Transient
     public var primaryMuscles: [MuscleGroup] {
-        get { MuscleGroup.decodeList(primaryMusclesRaw) }
+        get { MuscleGroup.normalizedPrimaryList(MuscleGroup.decodeList(primaryMusclesRaw)) }
         set {
-            primaryMusclesRaw = MuscleGroup.encodeList(newValue)
-            if let first: MuscleGroup = newValue.first {
+            let normalized: [MuscleGroup] = MuscleGroup.normalizedPrimaryList(newValue)
+            primaryMusclesRaw = MuscleGroup.encodeList(normalized)
+            if let first: MuscleGroup = normalized.first {
                 muscleGroupRaw = first.rawValue
             }
         }
     }
 
+    /// Músculos secundarios. El hombro siempre se agrupa bajo su identidad
+    /// general y se descarta lo que ya sea principal.
     @Transient
     public var secondaryMuscles: [MuscleGroup] {
-        get { MuscleGroup.decodeList(secondaryMusclesRaw) }
-        set { secondaryMusclesRaw = MuscleGroup.encodeList(newValue) }
+        get {
+            return MuscleGroup.normalizedSecondaryList(
+                MuscleGroup.decodeList(secondaryMusclesRaw),
+                excluding: primaryMuscles
+            )
+        }
+        set {
+            secondaryMusclesRaw = MuscleGroup.encodeList(
+                MuscleGroup.normalizedSecondaryList(newValue, excluding: primaryMuscles)
+            )
+        }
     }
 
     public init(
@@ -190,8 +207,12 @@ public final class Exercise {
 
         self.defaultRestConditionData = (try? JSONEncoder().encode(defaultRestCondition)) ?? Data()
         self.isCompound = isCompound
-        self.primaryMusclesRaw = MuscleGroup.encodeList(primaryMuscles)
-        self.secondaryMusclesRaw = MuscleGroup.encodeList(secondaryMuscles)
+
+        let normalizedPrimary: [MuscleGroup] = MuscleGroup.normalizedPrimaryList(primaryMuscles)
+        self.primaryMusclesRaw = MuscleGroup.encodeList(normalizedPrimary)
+        self.secondaryMusclesRaw = MuscleGroup.encodeList(
+            MuscleGroup.normalizedSecondaryList(secondaryMuscles, excluding: normalizedPrimary)
+        )
         self.whyGoodExercise = whyGoodExercise
         self.whyBadExercise = whyBadExercise
         self.whenRecommended = whenRecommended
@@ -204,7 +225,7 @@ public final class Exercise {
         self.catalogPrimaryMusclesText = catalogPrimaryMusclesText
         self.catalogSecondaryMusclesText = catalogSecondaryMusclesText
 
-        if let firstMuscle: MuscleGroup = primaryMuscles.first {
+        if let firstMuscle: MuscleGroup = normalizedPrimary.first {
             self.muscleGroupRaw = firstMuscle.rawValue
         }
     }

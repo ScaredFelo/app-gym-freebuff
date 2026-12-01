@@ -60,6 +60,8 @@ enum ExerciseDeletionService {
         case blockedByHistory(Int)
         /// No se pudo comprobar si está en uso: se conserva por seguridad.
         case blockedUnknown
+        /// No se pudo leer la marca de procedencia muscular del ejercicio.
+        case provenanceUnavailable
         case saveFailed
 
         /// Mensaje para la alerta de la interfaz. `nil` cuando se ha borrado.
@@ -78,6 +80,8 @@ enum ExerciseDeletionService {
                 return "«\(exercise.name)» tiene \(series) en el historial. Borrarlo eliminaría esos datos y cambiaría el volumen y las estadísticas de entrenamientos pasados, así que no se ha borrado. Puedes renombrarlo si no quieres usarlo."
             case .blockedUnknown:
                 return "No se ha podido comprobar si «\(exercise.name)» está en uso, así que no se ha borrado."
+            case .provenanceUnavailable:
+                return "No se ha podido leer la marca de procedencia muscular de «\(exercise.name)», así que no se ha borrado. No se ha modificado ningún dato."
             case .saveFailed:
                 return "No se ha podido eliminar «\(exercise.name)». Vuelve a intentarlo."
             }
@@ -96,6 +100,17 @@ enum ExerciseDeletionService {
 
         let historyCount: Int = exercise.logs.count
         guard historyCount == 0 else { return .blockedByHistory(historyCount) }
+
+        // La marca de procedencia va con el ejercicio: una fila huérfana podría
+        // aplicarse por error a un ejercicio restaurado con el mismo UUID. Se
+        // resuelve antes de borrar nada, de modo que un fallo de lectura deja el
+        // catálogo exactamente como estaba.
+        do {
+            try MuscleProvenanceStore.setFlags(.none, for: exercise.id, in: context)
+        } catch {
+            print("[Persistence] No se pudo leer la procedencia de «\(exercise.name)»: \(error)")
+            return .provenanceUnavailable
+        }
 
         context.delete(exercise)
         guard PersistenceService.saveOrRollback(context, operation: "eliminar el ejercicio") else {

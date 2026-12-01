@@ -70,7 +70,11 @@ struct ExerciseUsageStats: Equatable {
 /// mapa muscular y análisis biomecánico, presentada como ficha técnica.
 struct ExerciseDetailSheetView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
     @Query(sort: \WorkoutSession.startDate, order: .reverse) private var sessions: [WorkoutSession]
+    /// Marcas de procedencia cargadas en lote con una consulta que propaga
+    /// errores (`@Query` no los expone).
+    @State private var provenance: MuscleProvenanceSnapshot = .loading
     @State private var cachedStats: ExerciseUsageStats? = nil
 
     let exercise: Exercise
@@ -81,8 +85,25 @@ struct ExerciseDetailSheetView: View {
 
     private var primaryAccent: Color { MuscleHighlightRole.accent }
 
+    /// Clasificación efectiva de la ficha.
+    ///
+    /// Con la consulta correcta se respeta la procedencia guardada. Si la
+    /// consulta falló, se muestran las listas guardadas tal cual: tratarlas
+    /// como `.none` volvería a inferir músculos que el usuario eliminó a mano.
     private var info: ResolvedExerciseInfo {
-        return ExerciseKnowledgeService.resolvedInfo(for: exercise)
+        let flags: MuscleClassificationProvenance = provenance.flags(for: exercise.id)
+            ?? MuscleClassificationProvenance(hasCustomPrimary: true, hasCustomSecondary: true)
+        return ExerciseKnowledgeService.resolvedInfo(for: exercise, provenance: flags)
+    }
+
+    /// Aviso cuando la lectura de procedencia falla: sin ella no se infiere
+    /// ninguna clasificación.
+    private var provenanceNotice: some View {
+        Text("No se pudo leer la personalización muscular: se muestra la clasificación guardada, sin volver a inferir músculos.")
+            .font(EndfieldFont.label(8.0))
+            .foregroundStyle(EndfieldPalette.accentRed)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var stats: ExerciseUsageStats {
@@ -98,6 +119,9 @@ struct ExerciseDetailSheetView: View {
                     VStack(alignment: .leading, spacing: 14.0) {
                         headerSection
                         badgesSection
+                        if provenance.isUnavailable {
+                            provenanceNotice
+                        }
                         frequencySection
                         muscleMapSection
                         notesSection
@@ -124,6 +148,7 @@ struct ExerciseDetailSheetView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task {
+            provenance = MuscleProvenanceStore.snapshot(in: modelContext)
             guard cachedStats == nil else { return }
             cachedStats = ExerciseUsageStats.compute(for: exercise, sessions: sessions)
         }

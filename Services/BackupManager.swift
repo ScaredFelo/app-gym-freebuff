@@ -229,6 +229,10 @@ struct ExerciseBackupDTO: Codable, Equatable {
     /// Texto muscular original del catálogo (versión 3).
     var catalogPrimaryMusclesText: String? = nil
     var catalogSecondaryMusclesText: String? = nil
+    /// Procedencia de cada lista muscular (versión 7). Opcional para seguir
+    /// leyendo copias anteriores, que no la llevan.
+    var hasCustomPrimaryMuscles: Bool? = nil
+    var hasCustomSecondaryMuscles: Bool? = nil
 }
 
 extension ExerciseBackupDTO {
@@ -630,7 +634,10 @@ enum BackupManager {
         let sessions: [WorkoutSession] = try context.fetch(
             FetchDescriptor<WorkoutSession>(sortBy: [SortDescriptor(\WorkoutSession.startDate)])
         )
-        let exercises: [Exercise] = (try? context.fetch(FetchDescriptor<Exercise>())) ?? []
+        // Un fallo de lectura no puede producir una copia incompleta
+        // aparentemente válida: se propaga y la exportación se detiene.
+        let exercises: [Exercise] = try context.fetch(FetchDescriptor<Exercise>())
+        let provenanceByID: [UUID: MuscleClassificationProvenance] = try MuscleProvenanceStore.flagsByExerciseID(in: context)
         let assistedPlans: [AssistedWeekPlan] = (try? context.fetch(FetchDescriptor<AssistedWeekPlan>())) ?? []
         let folders: [RoutineFolder] = (try? context.fetch(
             FetchDescriptor<RoutineFolder>(sortBy: [SortDescriptor(\RoutineFolder.sortOrder)])
@@ -640,7 +647,10 @@ enum BackupManager {
         var exerciseSnapshotsByName: [String: ExerciseBackupDTO] = [:]
         var exerciseSnapshotsByID: [UUID: ExerciseBackupDTO] = [:]
         for exercise in exercises {
-            let snapshot: ExerciseBackupDTO = makeExerciseDTO(exercise)
+            let snapshot: ExerciseBackupDTO = makeExerciseDTO(
+                exercise,
+                provenance: provenanceByID[exercise.id] ?? .none
+            )
             let nameKey: String = normalizedName(exercise.name)
             if exerciseSnapshotsByName[nameKey] != nil {
                 issues.append(
@@ -671,6 +681,7 @@ enum BackupManager {
                 makeRoutineDTO(
                     routine,
                     folderID: folderIDByRoutineID[routine.id],
+                    provenanceByID: provenanceByID,
                     issues: &issues
                 )
             )
@@ -723,6 +734,7 @@ enum BackupManager {
     private static func makeRoutineDTO(
         _ routine: Routine,
         folderID: UUID?,
+        provenanceByID: [UUID: MuscleClassificationProvenance],
         issues: inout [BackupIssue]
     ) -> RoutineBackupDTO {
         let exercises: [RoutineExerciseBackupDTO] = routine.exercises
@@ -750,7 +762,9 @@ enum BackupManager {
                     targetWeight: routineExercise.defaultWeight,
                     restSeconds: routineExercise.restSeconds,
                     notes: routineExercise.notes,
-                    exercise: exercise.map(makeExerciseDTO),
+                    exercise: exercise.map { (value: Exercise) -> ExerciseBackupDTO in
+                        return makeExerciseDTO(value, provenance: provenanceByID[value.id] ?? .none)
+                    },
                     exerciseID: exercise?.id,
                     hasCustomRest: routineExercise.hasCustomRest
                 )
@@ -768,7 +782,10 @@ enum BackupManager {
         )
     }
 
-    private static func makeExerciseDTO(_ exercise: Exercise) -> ExerciseBackupDTO {
+    private static func makeExerciseDTO(
+        _ exercise: Exercise,
+        provenance: MuscleClassificationProvenance
+    ) -> ExerciseBackupDTO {
         var restSeconds: Int? = nil
         var restTargetBPM: Int? = nil
 
@@ -802,7 +819,9 @@ enum BackupManager {
             hasCustomEquipment: exercise.hasCustomEquipment,
             hasCustomRestCondition: exercise.hasCustomRestCondition,
             catalogPrimaryMusclesText: exercise.catalogPrimaryMusclesText,
-            catalogSecondaryMusclesText: exercise.catalogSecondaryMusclesText
+            catalogSecondaryMusclesText: exercise.catalogSecondaryMusclesText,
+            hasCustomPrimaryMuscles: provenance.hasCustomPrimary,
+            hasCustomSecondaryMuscles: provenance.hasCustomSecondary
         )
     }
 
@@ -1628,7 +1647,7 @@ enum BackupManager {
             var routineExercises: [RoutineExercise] = []
             for exerciseDTO in routineDTO.exercises {
                 let exerciseName: String = exerciseDTO.exercise?.name ?? ""
-                let exercise: Exercise? = exerciseLookup.resolve(
+                let exercise: Exercise? = try exerciseLookup.resolve(
                     snapshot: exerciseDTO.exercise,
                     explicitID: exerciseDTO.exerciseID,
                     name: exerciseName,
@@ -1695,7 +1714,49 @@ enum BackupManager {
             }
         }
 
+        /// - Throws: `MuscleProvenanceError` si no se puede aplicar la
+        ///   procedencia del archivo. La restauración se detiene en lugar de
+        ///   continuar con una protección desconocida.
         mutating func resolve(
+            snapshot: ExerciseBackupDTO?,
+            explicitID: UUID?,
+            name: String,
+            context: ModelContext
+        ) throws -> Exercise? {
+            let resolved: Exercise? = resolveFromStore(
+                snapshot: snapshot,
+                explicitID: explicitID,
+                name: name,
+                context: context
+            )
+            if let resolved = resolved, let snapshot = snapshot {
+                try applyProvenance(from: snapshot, to: resolved, context: context)
+            }
+            return resolved
+        }
+
+        /// Restaura la procedencia de las listas musculares del archivo. Las
+        /// copias anteriores no llevan estos campos: en ese caso no se toca la
+        /// marca que ya tuviera el ejercicio.
+        private mutating func applyProvenance(
+            from snapshot: ExerciseBackupDTO,
+            to exercise: Exercise,
+            context: ModelContext
+        ) throws {
+            let primary: Bool? = snapshot.hasCustomPrimaryMuscles
+            let secondary: Bool? = snapshot.hasCustomSecondaryMuscles
+            guard primary != nil || secondary != nil else { return }
+
+            var flags: MuscleClassificationProvenance = try MuscleProvenanceStore.flags(
+                for: exercise.id,
+                in: context
+            )
+            if let value = primary { flags.hasCustomPrimary = value }
+            if let value = secondary { flags.hasCustomSecondary = value }
+            try MuscleProvenanceStore.setFlags(flags, for: exercise.id, in: context)
+        }
+
+        private mutating func resolveFromStore(
             snapshot: ExerciseBackupDTO?,
             explicitID: UUID?,
             name: String,
@@ -1779,7 +1840,7 @@ enum BackupManager {
         var records: [WorkoutExerciseRecord] = []
 
         for exerciseDTO in dto.exercises {
-            let exercise: Exercise? = lookup.resolve(
+            let exercise: Exercise? = try lookup.resolve(
                 snapshot: exerciseDTO.exercise,
                 explicitID: exerciseDTO.exerciseID,
                 name: exerciseDTO.exerciseName,

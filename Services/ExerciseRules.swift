@@ -154,11 +154,22 @@ enum ExerciseRules {
         if text.contains("lumbar") || text.contains("erectores") {
             return .lowerBack
         }
-        if text.contains("hombro posterior") || text.contains("deltoides posterior") {
-            return .rearShoulders
+        // El hombro es un único músculo con tres porciones. El token concreto
+        // decide la porción; «hombro» sin más resuelve la identidad general.
+        if text.contains("hombro lateral") || text.contains("hombro medio")
+            || text.contains("deltoides lateral") || text.contains("deltoides medio") {
+            return .deltoidLateral
+        }
+        if text.contains("hombro anterior") || text.contains("deltoides anterior")
+            || text.contains("deltoides frontal") {
+            return .deltoidAnterior
+        }
+        if text.contains("hombro posterior") || text.contains("deltoides posterior")
+            || text.contains("deltoides espinal") {
+            return .deltoidPosterior
         }
         if text.contains("hombro") || text.contains("deltoides") {
-            return .frontShoulders
+            return .shoulder
         }
         if text.contains("trapecio") || text.contains("romboide") || text.contains("elevador") {
             return .upperBack
@@ -245,13 +256,11 @@ enum ExerciseRules {
     }
 
     static func primaryMuscles(for record: CatalogExerciseRecord) -> [MuscleGroup] {
-        return muscleList(from: record.primaryRaw)
+        return MuscleGroup.normalizedPrimaryList(muscleList(from: record.primaryRaw))
     }
 
     static func secondaryMuscles(for record: CatalogExerciseRecord) -> [MuscleGroup] {
         let primary: [MuscleGroup] = primaryMuscles(for: record)
-        return muscleList(from: record.secondaryRaw).filter { (group: MuscleGroup) -> Bool in
-            return !primary.contains(group)
-        }
+        return MuscleGroup.normalizedSecondaryList(muscleList(from: record.secondaryRaw), excluding: primary)
     }
 }

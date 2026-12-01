@@ -87,9 +87,14 @@ final class WeeklyMuscleVolumeCalculationTests: XCTestCase {
         return created
     }
 
+    /// Fixtures: ejercicios creados en memoria, sin filas de procedencia
+    /// persistidas. La procedencia vacía se pasa **de forma explícita** para
+    /// dejar claro que no se oculta ninguna consulta fallida; las pruebas de
+    /// personalización pasan sus propias marcas.
     private func week(from sessions: [WorkoutSession], at date: Date? = nil) -> WeeklyMuscleVolumeSummary {
         return WeeklyMuscleVolumeService.summary(
             sessions: sessions,
+            provenance: [:],
             referenceDate: date ?? referenceDate
         )
     }
@@ -108,7 +113,7 @@ final class WeeklyMuscleVolumeCalculationTests: XCTestCase {
         XCTAssertEqual(summary.volume(for: .chest), MuscleSetVolume(primarySets: 1, secondarySets: 0))
         XCTAssertEqual(summary.volume(for: .chest).totalSets, 1)
         // El nombre no inventa relaciones: el deltoides anterior no participa.
-        XCTAssertEqual(summary.volume(for: .frontShoulders), MuscleSetVolume.zero)
+        XCTAssertEqual(summary.volume(for: .deltoidAnterior), MuscleSetVolume.zero)
     }
 
     // MARK: Series secundarias
@@ -485,5 +490,371 @@ final class WeeklyMuscleVolumeBarGeometryTests: XCTestCase {
             secondaryOffset + WeeklyMuscleVolumeLabelLayout.labelWidth(for: 40),
             available + 0.001
         )
+    }
+}
+
+// MARK: - Fila única de hombro
+
+/// Verifica la fila de hombro de Progreso: un solo músculo con cuatro
+/// categorías (anterior, lateral, posterior y trabajo general) medidas con la
+/// misma escala que el resto de grupos y sin doble contabilización.
+final class ShoulderMuscleVolumeTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private var context: ModelContext!
+    private let referenceDate: Date = Date(timeIntervalSince1970: 1_700_000_000)
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let schema: Schema = Schema(versionedSchema: AppSchemaV6.self)
+        let configuration: ModelConfiguration = ModelConfiguration(isStoredInMemoryOnly: true)
+        container = try ModelContainer(for: schema, configurations: [configuration])
+        context = ModelContext(container)
+    }
+
+    override func tearDownWithError() throws {
+        context = nil
+        container = nil
+        try super.tearDownWithError()
+    }
+
+    // MARK: Utilidades
+
+    private func exercise(
+        _ name: String,
+        primary: [MuscleGroup],
+        secondary: [MuscleGroup],
+        trackingMode: ExerciseTrackingMode = .reps
+    ) -> Exercise {
+        let created: Exercise = Exercise(
+            name: name,
+            muscleGroup: primary.first ?? .chest,
+            trackingMode: trackingMode
+        )
+        created.primaryMuscles = primary
+        created.secondaryMuscles = secondary
+        context.insert(created)
+        return created
+    }
+
+    @discardableResult
+    private func session(endedAt endDate: Date, sets: [(Exercise, Bool)]) -> WorkoutSession {
+        let created: WorkoutSession = WorkoutSession(
+            startDate: endDate.addingTimeInterval(-3600.0),
+            endDate: endDate,
+            routineName: "Sesión de prueba"
+        )
+        context.insert(created)
+
+        var logs: [WorkoutSetLog] = []
+        for (index, item) in sets.enumerated() {
+            let log: WorkoutSetLog = WorkoutSetLog(
+                date: endDate,
+                weight: 40.0,
+                reps: 10,
+                isCompleted: item.1,
+                setNumber: index + 1,
+                exercise: item.0,
+                session: created
+            )
+            context.insert(log)
+            logs.append(log)
+        }
+        created.setsCompleted = logs
+        return created
+    }
+
+    /// Repite un ejercicio tantas series completadas como indique el número.
+    private func completed(_ count: Int, of exercise: Exercise) -> [(Exercise, Bool)] {
+        var sets: [(Exercise, Bool)] = []
+        for _ in 0..<count {
+            sets.append((exercise, true))
+        }
+        return sets
+    }
+
+    /// Fixtures: ejercicios creados en memoria, sin filas de procedencia
+    /// persistidas. La procedencia vacía se pasa **de forma explícita** para
+    /// dejar claro que no se oculta ninguna consulta fallida; las pruebas de
+    /// personalización pasan sus propias marcas.
+    private func week(from sessions: [WorkoutSession], at date: Date? = nil) -> WeeklyMuscleVolumeSummary {
+        return WeeklyMuscleVolumeService.summary(
+            sessions: sessions,
+            provenance: [:],
+            referenceDate: date ?? referenceDate
+        )
+    }
+
+    // MARK: Categorías
+
+    func testLateralDeltoidPrimaryCountsOnlyInItsOwnCategory() {
+        let raise: Exercise = exercise("Elevaciones laterales", primary: [.deltoidLateral], secondary: [.upperBack])
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(3, of: raise)
+        )
+
+        let summary: WeeklyMuscleVolumeSummary = week(from: [workout])
+        let shoulder: ShoulderDeltoidVolume = summary.shoulderVolume
+
+        XCTAssertEqual(shoulder.lateralSets, 3)
+        XCTAssertEqual(shoulder.anteriorSets, 0)
+        XCTAssertEqual(shoulder.posteriorSets, 0)
+        XCTAssertEqual(shoulder.secondarySets, 0)
+        XCTAssertEqual(shoulder.totalSets, 3)
+        XCTAssertEqual(summary.volume(for: .deltoidLateral), MuscleSetVolume(primarySets: 3, secondarySets: 0))
+        XCTAssertEqual(summary.volume(for: .deltoidAnterior), MuscleSetVolume.zero)
+        XCTAssertEqual(summary.volume(for: .deltoidPosterior), MuscleSetVolume.zero)
+    }
+
+    func testAnteriorDeltoidPrimaryDoesNotLightTheOtherPortions() {
+        let raise: Exercise = exercise("Elevaciones frontales", primary: [.deltoidAnterior], secondary: [.upperBack])
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(2, of: raise)
+        )
+
+        let shoulder: ShoulderDeltoidVolume = week(from: [workout]).shoulderVolume
+
+        XCTAssertEqual(shoulder.anteriorSets, 2)
+        XCTAssertEqual(shoulder.lateralSets, 0)
+        XCTAssertEqual(shoulder.posteriorSets, 0)
+    }
+
+    func testPosteriorDeltoidPrimaryDoesNotLightTheOtherPortions() {
+        let fly: Exercise = exercise("Aperturas inversas", primary: [.deltoidPosterior], secondary: [.upperBack])
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(4, of: fly)
+        )
+
+        let shoulder: ShoulderDeltoidVolume = week(from: [workout]).shoulderVolume
+
+        XCTAssertEqual(shoulder.posteriorSets, 4)
+        XCTAssertEqual(shoulder.anteriorSets, 0)
+        XCTAssertEqual(shoulder.lateralSets, 0)
+    }
+
+    func testSecondaryShoulderCountsUnderGeneralIdentityWithoutSubdivision() {
+        let bench: Exercise = exercise("Press banca", primary: [.chest], secondary: [.shoulder, .triceps])
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(2, of: bench)
+        )
+
+        let summary: WeeklyMuscleVolumeSummary = week(from: [workout])
+        let shoulder: ShoulderDeltoidVolume = summary.shoulderVolume
+
+        XCTAssertEqual(shoulder.secondarySets, 2)
+        XCTAssertEqual(shoulder.anteriorSets, 0)
+        XCTAssertEqual(shoulder.lateralSets, 0)
+        XCTAssertEqual(shoulder.posteriorSets, 0)
+        // No se inventa una subdivisión secundaria.
+        XCTAssertNil(summary.sets[.deltoidAnterior])
+        XCTAssertNil(summary.sets[.deltoidLateral])
+        XCTAssertNil(summary.sets[.deltoidPosterior])
+    }
+
+    func testShoulderRowTotalCombinesTheFourCategories() {
+        let anterior: Exercise = exercise("Elevaciones frontales", primary: [.deltoidAnterior], secondary: [])
+        let lateral: Exercise = exercise("Elevaciones laterales", primary: [.deltoidLateral], secondary: [])
+        let posterior: Exercise = exercise("Aperturas inversas", primary: [.deltoidPosterior], secondary: [])
+        let bench: Exercise = exercise("Press banca", primary: [.chest], secondary: [.shoulder])
+
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(1, of: anterior)
+                + completed(2, of: lateral)
+                + completed(3, of: posterior)
+                + completed(4, of: bench)
+        )
+
+        let summary: WeeklyMuscleVolumeSummary = week(from: [workout])
+
+        XCTAssertEqual(summary.shoulderVolume.anteriorSets, 1)
+        XCTAssertEqual(summary.shoulderVolume.lateralSets, 2)
+        XCTAssertEqual(summary.shoulderVolume.posteriorSets, 3)
+        XCTAssertEqual(summary.shoulderVolume.secondarySets, 4)
+        XCTAssertEqual(summary.shoulderVolume.totalSets, 10)
+        XCTAssertEqual(summary.rowTotalSets(for: .shoulder), 10)
+    }
+
+    func testShoulderPrimaryAndSecondaryNeverDoubleCount() {
+        let raise: Exercise = Exercise(name: "Elevaciones laterales", muscleGroup: .deltoidLateral)
+        raise.primaryMuscles = [.deltoidLateral]
+        raise.secondaryMuscles = [.shoulder]
+        context.insert(raise)
+
+        // El modelo agrupa el hombro secundario y descarta el que ya es
+        // principal, así que la serie solo puede contarse una vez.
+        XCTAssertEqual(raise.secondaryMuscles, [])
+
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(1, of: raise)
+        )
+        let shoulder: ShoulderDeltoidVolume = week(from: [workout]).shoulderVolume
+
+        XCTAssertEqual(shoulder.lateralSets, 1)
+        XCTAssertEqual(shoulder.secondarySets, 0)
+        XCTAssertEqual(shoulder.totalSets, 1)
+    }
+
+    // MARK: Fila única y escala
+
+    func testShoulderOccupiesASingleProgressRow() {
+        let rows: [MuscleGroup] = MuscleGroup.progressRows
+
+        XCTAssertEqual(rows.filter { (group: MuscleGroup) -> Bool in group == .shoulder }.count, 1)
+        XCTAssertFalse(rows.contains(.deltoidAnterior))
+        XCTAssertFalse(rows.contains(.deltoidLateral))
+        XCTAssertFalse(rows.contains(.deltoidPosterior))
+        XCTAssertEqual(rows.count, MuscleGroup.allCases.count - MuscleGroup.deltoidSubdivisions.count)
+    }
+
+    func testMaxScaleUsesCombinedShoulderVolume() {
+        let anterior: Exercise = exercise("Elevaciones frontales", primary: [.deltoidAnterior], secondary: [])
+        let lateral: Exercise = exercise("Elevaciones laterales", primary: [.deltoidLateral], secondary: [])
+        let posterior: Exercise = exercise("Aperturas inversas", primary: [.deltoidPosterior], secondary: [])
+        let bench: Exercise = exercise("Press banca", primary: [.chest], secondary: [.shoulder])
+        let row: Exercise = exercise("Remo", primary: [.lats], secondary: [.biceps])
+
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(2, of: anterior)
+                + completed(4, of: lateral)
+                + completed(1, of: posterior)
+                + completed(3, of: bench)
+                + completed(7, of: row)
+        )
+
+        let summary: WeeklyMuscleVolumeSummary = week(from: [workout])
+
+        // Hombro 2 + 4 + 1 + 3 = 10; dorsal 7. La escala global es 10.
+        XCTAssertEqual(summary.shoulderVolume.totalSets, 10)
+        XCTAssertEqual(summary.volume(for: .lats).totalSets, 7)
+        XCTAssertEqual(summary.maxTotalSets, 10)
+    }
+
+    func testShoulderRowWidthsShareTheGlobalMaximum() {
+        let anterior: Exercise = exercise("Elevaciones frontales", primary: [.deltoidAnterior], secondary: [])
+        let lateral: Exercise = exercise("Elevaciones laterales", primary: [.deltoidLateral], secondary: [])
+        let posterior: Exercise = exercise("Aperturas inversas", primary: [.deltoidPosterior], secondary: [])
+        let bench: Exercise = exercise("Press banca", primary: [.chest], secondary: [.shoulder])
+
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(1, of: anterior)
+                + completed(2, of: lateral)
+                + completed(3, of: posterior)
+                + completed(4, of: bench)
+        )
+
+        let summary: WeeklyMuscleVolumeSummary = week(from: [workout])
+        let available: CGFloat = 240.0
+        let widths: WeeklyMuscleVolumeSegmentedWidths = WeeklyMuscleVolumeSegmentedWidths.widths(
+            available: available,
+            values: summary.shoulderVolume.segments,
+            maxTotalSets: summary.maxTotalSets
+        )
+
+        XCTAssertEqual(widths.segmentWidths.count, 4)
+        XCTAssertEqual(widths.segmentWidths[0], available * 1.0 / 10.0, accuracy: 0.001)
+        XCTAssertEqual(widths.segmentWidths[1], available * 2.0 / 10.0, accuracy: 0.001)
+        XCTAssertEqual(widths.segmentWidths[2], available * 3.0 / 10.0, accuracy: 0.001)
+        XCTAssertEqual(widths.segmentWidths[3], available * 4.0 / 10.0, accuracy: 0.001)
+        // La suma de los cuatro segmentos es proporcional al volumen total del
+        // hombro con la misma referencia que el resto de grupos.
+        XCTAssertEqual(widths.total, available * 10.0 / 10.0, accuracy: 0.001)
+    }
+
+    func testZeroShoulderVolumeProducesNoSegments() {
+        let widths: WeeklyMuscleVolumeSegmentedWidths = WeeklyMuscleVolumeSegmentedWidths.widths(
+            available: 200.0,
+            values: [0, 0, 0, 0],
+            maxTotalSets: 0
+        )
+        let labels: [WeeklyMuscleVolumeSegmentLabel] = WeeklyMuscleVolumeSegmentLabelLayout.labels(
+            available: 200.0,
+            widths: widths.segmentWidths,
+            values: [0, 0, 0, 0]
+        )
+
+        XCTAssertEqual(widths, WeeklyMuscleVolumeSegmentedWidths.zero)
+        XCTAssertEqual(widths.total, 0.0)
+        XCTAssertTrue(labels.isEmpty)
+    }
+
+    func testExtremeSegmentKeepsTheSharedScale() {
+        let widths: WeeklyMuscleVolumeSegmentedWidths = WeeklyMuscleVolumeSegmentedWidths.widths(
+            available: 200.0,
+            values: [1, 40, 0, 0],
+            maxTotalSets: 41
+        )
+
+        XCTAssertEqual(widths.segmentWidths[0], 200.0 * 1.0 / 41.0, accuracy: 0.001)
+        XCTAssertEqual(widths.segmentWidths[1], 200.0 * 40.0 / 41.0, accuracy: 0.001)
+        XCTAssertEqual(widths.segmentWidths[2], 0.0, accuracy: 0.001)
+        XCTAssertEqual(widths.segmentWidths[3], 0.0, accuracy: 0.001)
+        XCTAssertEqual(widths.total, 200.0, accuracy: 0.001)
+    }
+
+    func testSegmentLabelsStayInsideTheirSegmentsWhenTheyFit() {
+        let widths: [CGFloat] = [60.0, 90.0, 50.0, 40.0]
+        let labels: [WeeklyMuscleVolumeSegmentLabel] = WeeklyMuscleVolumeSegmentLabelLayout.labels(
+            available: 240.0,
+            widths: widths,
+            values: [3, 6, 2, 5]
+        )
+
+        XCTAssertEqual(labels.count, 4)
+        XCTAssertTrue(labels.allSatisfy { (label: WeeklyMuscleVolumeSegmentLabel) -> Bool in
+            return label.isInside
+        })
+        XCTAssertEqual(labels.map { $0.offset }, [6.0, 66.0, 156.0, 206.0])
+    }
+
+    // MARK: Periodo y cardio
+
+    func testShoulderVolumeFollowsTheWeekWindow() {
+        let lateral: Exercise = exercise("Elevaciones laterales", primary: [.deltoidLateral], secondary: [])
+        let posterior: Exercise = exercise("Aperturas inversas", primary: [.deltoidPosterior], secondary: [])
+
+        let current: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-2.0 * 86400.0),
+            sets: completed(3, of: lateral)
+        )
+        let previous: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-9.0 * 86400.0),
+            sets: completed(2, of: posterior)
+        )
+
+        let currentWeek: WeeklyMuscleVolumeSummary = week(from: [previous, current])
+        XCTAssertEqual(currentWeek.shoulderVolume.lateralSets, 3)
+        XCTAssertEqual(currentWeek.shoulderVolume.posteriorSets, 0)
+
+        let shiftedDate: Date = referenceDate.addingTimeInterval(-7.0 * 86400.0)
+        let shiftedWeek: WeeklyMuscleVolumeSummary = week(from: [previous, current], at: shiftedDate)
+        XCTAssertEqual(shiftedWeek.shoulderVolume.posteriorSets, 2)
+        XCTAssertEqual(shiftedWeek.shoulderVolume.lateralSets, 0)
+    }
+
+    func testShoulderAggregationKeepsCardioMinutesSeparate() {
+        let bike: Exercise = exercise("Bici estática", primary: [.cardio], secondary: [], trackingMode: .minutes)
+        let lateral: Exercise = exercise("Elevaciones laterales", primary: [.deltoidLateral], secondary: [])
+
+        let workout: WorkoutSession = session(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            sets: completed(20, of: bike) + completed(2, of: lateral)
+        )
+
+        let summary: WeeklyMuscleVolumeSummary = week(from: [workout])
+
+        XCTAssertEqual(summary.cardioMinutes, 200)
+        XCTAssertEqual(summary.shoulderVolume.lateralSets, 2)
+        XCTAssertEqual(summary.shoulderVolume.totalSets, 2)
+        XCTAssertEqual(summary.volume(for: .cardio), MuscleSetVolume.zero)
+        // El cardio no contamina la escala de series.
+        XCTAssertEqual(summary.maxTotalSets, 2)
     }
 }

@@ -58,7 +58,8 @@ public struct ExerciseFilterState: Equatable {
             return false
         }
 
-        if let selectedMuscleGroup, exercise.muscleGroup != selectedMuscleGroup {
+        if let selectedMuscleGroup,
+           !ExerciseFilterState.muscleMatches(exercise.muscleGroup, selected: selectedMuscleGroup) {
             return false
         }
 
@@ -71,6 +72,17 @@ public struct ExerciseFilterState: Equatable {
         }
 
         return true
+    }
+
+    /// El hombro es un único grupo con tres porciones: filtrar por «Hombro»
+    /// devuelve también los ejercicios cuya porción principal es anterior,
+    /// lateral o posterior. Filtrar por una porción concreta devuelve solo los
+    /// ejercicios que la tienen como objetivo.
+    public static func muscleMatches(_ exerciseGroup: MuscleGroup, selected: MuscleGroup) -> Bool {
+        if selected == .shoulder {
+            return exerciseGroup.isShoulder
+        }
+        return exerciseGroup == selected
     }
 
     /// Aplica el estado a una lista ya ordenada, conservando su orden original.

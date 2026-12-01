@@ -64,9 +64,34 @@ public enum ExerciseKnowledgeService {
     /// a los rangos de repeticiones 6-8 / 8-10.
     public static let migrationFlagKey: String = "didMigrateExercisesToNewMusclesAndReps_v1"
 
+    /// Lector de las marcas de procedencia de un contexto.
+    ///
+    /// Las migraciones lo reciben inyectado para poder probar un fallo de
+    /// lectura sin manipular SwiftData. El lector real devuelve todas las
+    /// marcas en una sola consulta y propaga cualquier error.
+    public typealias MuscleProvenanceBatchReader = (ModelContext) throws -> [UUID: MuscleClassificationProvenance]
+
+    /// Lector real: una consulta para todo el catálogo.
+    ///
+    /// Nunca sustituye un error de consulta por un diccionario vacío: si no se
+    /// puede leer la procedencia, la migración que lo use tiene que detenerse.
+    public static let batchProvenanceReader: MuscleProvenanceBatchReader = { (context: ModelContext) throws -> [UUID: MuscleClassificationProvenance] in
+        return try MuscleProvenanceStore.flagsByExerciseID(in: context)
+    }
+
     // MARK: API pública
 
     public static func resolvedInfo(for exercise: Exercise) -> ResolvedExerciseInfo {
+        return resolvedInfo(for: exercise, provenance: .none)
+    }
+
+    /// Igual que `resolvedInfo(for:)` pero respetando la procedencia: una lista
+    /// vacía elegida a mano no se sustituye por la inferida al mostrarla, para
+    /// que la ficha no la vuelva a rellenar al guardar.
+    public static func resolvedInfo(
+        for exercise: Exercise,
+        provenance: MuscleClassificationProvenance
+    ) -> ResolvedExerciseInfo {
         let inferred: ResolvedExerciseInfo = inferredInfo(for: exercise)
 
         let storedPrimary: [MuscleGroup] = exercise.primaryMuscles
@@ -78,11 +103,19 @@ public enum ExerciseKnowledgeService {
             || !exercise.whenNotRecommended.isEmpty
         let hasStoredKnowledge: Bool = hasStoredMuscles || hasStoredTexts
 
-        let primary: [MuscleGroup] = storedPrimary.isEmpty ? inferred.primaryMuscles : storedPrimary
-        let secondarySource: [MuscleGroup] = storedSecondary.isEmpty ? inferred.secondaryMuscles : storedSecondary
-        let secondary: [MuscleGroup] = secondarySource.filter { (muscle: MuscleGroup) -> Bool in
-            return !primary.contains(muscle)
-        }
+        // La normalización vive en `MuscleGroup`: una sola porción del
+        // deltoides como principal y el hombro como identidad secundaria. Una
+        // lista personalizada se muestra tal cual, aunque esté vacía.
+        let usesInferredPrimary: Bool = storedPrimary.isEmpty && !provenance.hasCustomPrimary
+        let primary: [MuscleGroup] = MuscleGroup.normalizedPrimaryList(
+            usesInferredPrimary ? inferred.primaryMuscles : storedPrimary
+        )
+        let usesInferredSecondary: Bool = storedSecondary.isEmpty && !provenance.hasCustomSecondary
+        let secondarySource: [MuscleGroup] = usesInferredSecondary ? inferred.secondaryMuscles : storedSecondary
+        let secondary: [MuscleGroup] = MuscleGroup.normalizedSecondaryList(
+            secondarySource,
+            excluding: primary
+        )
         let isCompound: Bool = hasStoredKnowledge ? exercise.isCompound : inferred.isCompound
         // El perfil manda por defecto; una elección manual del usuario manda siempre.
         let requiresStraps: Bool = exercise.hasCustomRequiresStraps ? exercise.requiresStraps : inferred.requiresStraps
@@ -102,28 +135,591 @@ public enum ExerciseKnowledgeService {
 
     /// Migración idempotente del catálogo ya guardado en SwiftData.
     ///
-    /// Reclasifica músculos, grupo objetivo, tipo de movimiento y rango de
-    /// repeticiones (6-8 complejos, 8-10 aislamiento) conservando notas,
-    /// equipamiento e historial de sesiones.
+    /// Reclasifica grupo objetivo, tipo de movimiento y rango de repeticiones
+    /// (6-8 complejos, 8-10 aislamiento) conservando notas, equipamiento e
+    /// historial de sesiones.
+    ///
+    /// Las clasificaciones musculares no se escriben directamente: pasan por
+    /// la misma reconciliación contra la procedencia del catálogo que usa la
+    /// migración de las subdivisiones del deltoides. Así esta pasada no puede
+    /// sobrescribir una elección manual antes de que la otra migración tenga
+    /// ocasión de protegerla.
+    ///
+    /// - Parameters:
+    ///   - container: contenedor del que se crea un contexto exclusivo de la
+    ///     migración. Nunca se usa el contexto de la interfaz.
+    ///   - defaults: dominio de preferencias; las pruebas usan uno propio para
+    ///     que el estado de las banderas sea determinista.
+    ///   - readProvenance: lectura de las marcas de procedencia. Se inyecta en
+    ///     las pruebas para simular un fallo de consulta; sin una lectura
+    ///     correcta la migración se detiene y no marca su bandera.
+    ///   - save: persistencia de la migración. Se inyecta en las pruebas para
+    ///     simular un fallo de guardado; en la app es `save()` del contexto de
+    ///     migración.
+    /// - Returns: `true` si la migración ha quedado persistida (o ya lo
+    ///   estaba). `false` si debe reintentarse en el próximo arranque.
     @MainActor
-    public static func migrateExistingExercisesIfNeeded(context: ModelContext) {
-        let defaults: UserDefaults = UserDefaults.standard
-        guard !defaults.bool(forKey: migrationFlagKey) else { return }
+    public static func migrateExistingExercisesIfNeeded(
+        container: ModelContainer,
+        defaults: UserDefaults = .standard,
+        readProvenance: MuscleProvenanceBatchReader = ExerciseKnowledgeService.batchProvenanceReader,
+        save: (ModelContext) throws -> Void = { (context: ModelContext) in try context.save() }
+    ) -> Bool {
+        guard !defaults.bool(forKey: migrationFlagKey) else { return true }
+
+        // Contexto exclusivo de la migración: sus escrituras no se mezclan con
+        // los cambios pendientes de la interfaz y `rollback()` solo puede
+        // descartar lo que ha escrito esta pasada.
+        let context: ModelContext = makeMigrationContext(container)
 
         let descriptor: FetchDescriptor<Exercise> = FetchDescriptor<Exercise>()
-        guard let exercises: [Exercise] = try? context.fetch(descriptor) else { return }
+        let exercises: [Exercise]
+        do {
+            exercises = try context.fetch(descriptor)
+        } catch {
+            print("Error leyendo los ejercicios para la migración del catálogo: \(error)")
+            return false
+        }
+
+        let provenance: [UUID: MuscleClassificationProvenance]
+        do {
+            provenance = try readProvenance(context)
+        } catch {
+            // Sin procedencia no se puede distinguir una lista vacía elegida a
+            // mano de una lista sin clasificar: continuar supondría tratarla
+            // como `.none` y reescribir la elección del usuario.
+            context.rollback()
+            print("Error leyendo la procedencia muscular para la migración del catálogo: \(error)")
+            return false
+        }
 
         for exercise in exercises {
             let inferred: ResolvedExerciseInfo = inferredInfo(for: exercise)
-            apply(inferred, to: exercise, overwriteTexts: false)
+            apply(
+                inferred,
+                to: exercise,
+                overwriteTexts: false,
+                provenance: provenance[exercise.id] ?? .none
+            )
         }
 
         do {
-            try context.save()
-            defaults.set(true, forKey: migrationFlagKey)
+            try save(context)
         } catch {
+            // La bandera solo se marca con la persistencia ya completada: si
+            // falla, la migración se reintenta entera en el siguiente arranque.
+            // El contexto es exclusivo, así que deshacerlo no toca nada ajeno.
+            context.rollback()
             print("Error migrando el catálogo de ejercicios: \(error)")
+            return false
         }
+
+        defaults.set(true, forKey: migrationFlagKey)
+        return true
+    }
+
+    /// Contexto propio de una migración, creado a partir del contenedor real.
+    ///
+    /// El autoguardado se desactiva para que el único guardado sea el explícito
+    /// de la migración: si el contexto guardara por su cuenta, una tentativa a
+    /// medias podría persistirse antes de que la bandera esté marcada.
+    @MainActor
+    private static func makeMigrationContext(_ container: ModelContainer) -> ModelContext {
+        let context: ModelContext = ModelContext(container)
+        context.autosaveEnabled = false
+        return context
+    }
+
+    /// Bandera de la migración del deltoides a la estructura
+    /// Hombro → Deltoides → anterior / lateral / posterior.
+    public static let deltoidSubdivisionMigrationFlagKey: String =
+        "didMigrateExercisesToDeltoidSubdivisions_v2"
+
+    /// Referencia de clasificación original del catálogo.
+    ///
+    /// `catalogPrimaryMusclesText` y `catalogSecondaryMusclesText` se guardan al
+    /// crear el ejercicio desde el catálogo y la edición manual no los reescribe:
+    /// son el metadato de procedencia que distingue una fila oficial sin
+    /// personalizar de un ejercicio propio que casualmente comparta nombre.
+    public struct CatalogClassificationReference {
+        public let primary: [MuscleGroup]?
+        public let secondary: [MuscleGroup]?
+
+        /// `true` si el ejercicio conserva el texto con el que lo creó el
+        /// catálogo. Sin ese metadato la procedencia es ambigua.
+        public var exists: Bool { primary != nil || secondary != nil }
+    }
+
+    /// Reconstruye la clasificación que el catálogo guardó con el ejercicio a
+    /// partir de su texto original, aplicando las mismas normalizaciones que la
+    /// app usa hoy.
+    public static func catalogClassificationReference(for exercise: Exercise) -> CatalogClassificationReference {
+        let primaryText: String = exercise.catalogPrimaryMusclesText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let secondaryText: String = exercise.catalogSecondaryMusclesText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let primary: [MuscleGroup]? = primaryText.isEmpty
+            ? nil
+            : MuscleGroup.normalizedPrimaryList(ExerciseRules.muscleList(from: primaryText))
+        let secondary: [MuscleGroup]? = secondaryText.isEmpty
+            ? nil
+            : MuscleGroup.normalizedSecondaryList(
+                ExerciseRules.muscleList(from: secondaryText),
+                excluding: primary ?? []
+            )
+
+        return CatalogClassificationReference(primary: primary, secondary: secondary)
+    }
+
+    /// Clasificación final de una lista muscular sin perder elecciones manuales.
+    ///
+    /// Es el único punto de decisión que comparten todas las rutas que escriben
+    /// músculos (migración v1, migración v2, refresco de conocimiento y
+    /// unificación de duplicados). Reglas, en orden:
+    /// 1. Sin clasificación inferida no hay nada que aplicar: se conserva lo
+    ///    guardado.
+    /// 2. Si la lista está marcada como personalizada, manda el usuario aunque
+    ///    esté vacía: una lista vacía puede ser una decisión explícita y la
+    ///    migración no la vuelve a rellenar.
+    /// 3. Sin datos guardados (y sin personalización declarada) se aplica la
+    ///    inferida: no hay nada que perder.
+    /// 4. Sin texto original del catálogo la procedencia es ambigua: se
+    ///    conserva lo guardado. El nombre del ejercicio, por sí solo, nunca
+    ///    autoriza a reclasificar.
+    /// 5. Si lo guardado usa la codificación antigua del hombro
+    ///    («Deltoides anterior / lateral»), solo se migra cuando su firma
+    ///    heredada coincide con la de la clasificación inferida. En caso
+    ///    contrario la lista contiene una elección del usuario y se conserva.
+    /// 6. Si lo guardado coincide con la clasificación original del catálogo,
+    ///    el ejercicio nunca se personalizó: se aplica la nueva.
+    /// 7. Cualquier otra combinación es una elección manual: se conserva.
+    ///
+    /// La idempotencia no necesita un caso propio: una lista ya reconciliada
+    /// o es la inferida (reglas 5 y 6) o ha dejado de coincidir con el
+    /// catálogo (regla 7), así que la segunda pasada devuelve el mismo valor.
+    static func reconciledMuscleList(
+        stored: [MuscleGroup],
+        storedRaw: String,
+        inferred: [MuscleGroup],
+        catalog: [MuscleGroup]?,
+        isCustom: Bool
+    ) -> [MuscleGroup] {
+        guard !inferred.isEmpty else { return stored }
+        guard !isCustom else { return stored }
+        guard !stored.isEmpty else { return inferred }
+
+        // Una codificación antigua del hombro también podía ser una elección
+        // deliberada de la interfaz anterior: solo es seguro migrarla cuando
+        // el ejercicio declara su procedencia de catálogo.
+        guard let catalog else { return stored }
+
+        if MuscleGroup.usesLegacyShoulderEncoding(storedRaw) {
+            let matchesLegacyForm: Bool = MuscleGroup.legacySignature(stored)
+                == MuscleGroup.legacySignature(inferred)
+            return matchesLegacyForm ? inferred : stored
+        }
+
+        if catalog == stored { return inferred }
+
+        return stored
+    }
+
+    /// Clasificación reconciliada de un ejercicio completo.
+    struct ReconciledClassification {
+        let primary: [MuscleGroup]
+        let secondary: [MuscleGroup]
+    }
+
+    /// Reconcilia principal y secundario **por separado** contra la
+    /// procedencia del catálogo. Una personalización del principal no implica
+    /// que el secundario también esté personalizado, ni al contrario.
+    static func reconciledClassification(
+        for exercise: Exercise,
+        inferred: ResolvedExerciseInfo,
+        provenance: MuscleClassificationProvenance
+    ) -> ReconciledClassification {
+        let reference: CatalogClassificationReference = catalogClassificationReference(for: exercise)
+
+        let primary: [MuscleGroup] = reconciledMuscleList(
+            stored: exercise.primaryMuscles,
+            storedRaw: exercise.primaryMusclesRaw,
+            inferred: inferred.primaryMuscles,
+            catalog: reference.primary,
+            isCustom: provenance.hasCustomPrimary
+        )
+        let secondaryCandidates: [MuscleGroup] = reconciledMuscleList(
+            stored: exercise.secondaryMuscles,
+            storedRaw: exercise.secondaryMusclesRaw,
+            inferred: inferred.secondaryMuscles,
+            catalog: reference.secondary,
+            isCustom: provenance.hasCustomSecondary
+        )
+
+        return ReconciledClassification(
+            primary: primary,
+            // El hombro secundario se agrupa bajo su identidad general y se
+            // descarta lo que ya sea principal: nunca se duplica.
+            secondary: MuscleGroup.normalizedSecondaryList(secondaryCandidates, excluding: primary)
+        )
+    }
+
+    /// Escribe la clasificación reconciliada de un ejercicio.
+    ///
+    /// Solo guarda la lista que cambia de verdad, para no marcar como
+    /// personalizada una fila que la migración no ha modificado.
+    static func applyReconciledMuscles(
+        for exercise: Exercise,
+        inferred: ResolvedExerciseInfo,
+        provenance: MuscleClassificationProvenance
+    ) {
+        let reconciled: ReconciledClassification = reconciledClassification(
+            for: exercise,
+            inferred: inferred,
+            provenance: provenance
+        )
+        let currentPrimary: [MuscleGroup] = exercise.primaryMuscles
+        let currentSecondary: [MuscleGroup] = exercise.secondaryMuscles
+
+        if reconciled.primary != currentPrimary {
+            // El setter mantiene el grupo objetivo alineado con el principal.
+            exercise.primaryMuscles = reconciled.primary
+        }
+        if reconciled.secondary != currentSecondary {
+            exercise.secondaryMuscles = reconciled.secondary
+        }
+    }
+
+    /// Reclasifica una sola vez los ejercicios ya guardados en SwiftData para
+    /// que el deltoides lateral exista también en las bases existentes.
+    ///
+    /// - Solo reclasifica filas oficiales sin personalizar: el nombre por sí
+    ///   solo no basta, hace falta el texto original del catálogo y que la
+    ///   clasificación guardada coincida con la que ese texto produce.
+    /// - Las elecciones manuales de músculos principales o secundarios se
+    ///   conservan tal cual, incluidas las listas vacías.
+    /// - Actualiza únicamente los músculos principal y secundario; conserva
+    ///   nombre, notas, equipamiento, descansos, textos y todo el historial.
+    /// - Traduce los valores antiguos del deltoides a la estructura nueva sin
+    ///   cambiar ningún identificador (`Exercise.id` se mantiene, así que
+    ///   rutinas y series históricas siguen apuntando al mismo ejercicio). Un
+    ///   valor ambiguo sin procedencia demostrable conserva su `raw` original.
+    /// - Es idempotente: la bandera impide que vuelva a ejecutarse.
+    /// - Parameters:
+    ///   - container: contenedor del que se crea un contexto exclusivo de la
+    ///     migración. Nunca se usa el contexto de la interfaz.
+    ///   - defaults: dominio de preferencias; las pruebas usan uno propio para
+    ///     que el estado de las banderas sea determinista.
+    ///   - readProvenance: lectura de las marcas de procedencia. Se inyecta en
+    ///     las pruebas para simular un fallo de consulta; sin una lectura
+    ///     correcta la migración se detiene y no marca su bandera.
+    ///   - save: persistencia de la migración. Se inyecta en las pruebas para
+    ///     simular un fallo de guardado; en la app es `save()` del contexto de
+    ///     migración.
+    /// - Returns: `true` si la migración ha quedado persistida (o ya lo
+    ///   estaba). `false` si debe reintentarse en el próximo arranque.
+    @MainActor
+    public static func migrateDeltoidSubdivisionsIfNeeded(
+        container: ModelContainer,
+        defaults: UserDefaults = .standard,
+        readProvenance: MuscleProvenanceBatchReader = ExerciseKnowledgeService.batchProvenanceReader,
+        save: (ModelContext) throws -> Void = { (context: ModelContext) in try context.save() }
+    ) -> Bool {
+        guard !defaults.bool(forKey: deltoidSubdivisionMigrationFlagKey) else { return true }
+
+        // Mismo aislamiento que la v1: contexto propio y sin autoguardado.
+        let context: ModelContext = makeMigrationContext(container)
+
+        let descriptor: FetchDescriptor<Exercise> = FetchDescriptor<Exercise>()
+        let exercises: [Exercise]
+        do {
+            exercises = try context.fetch(descriptor)
+        } catch {
+            print("Error leyendo los ejercicios para la migración del deltoides: \(error)")
+            return false
+        }
+
+        let provenance: [UUID: MuscleClassificationProvenance]
+        do {
+            provenance = try readProvenance(context)
+        } catch {
+            // Misma regla que en la v1: una lectura fallida no es una lista
+            // sin personalizar.
+            context.rollback()
+            print("Error leyendo la procedencia muscular para la migración del deltoides: \(error)")
+            return false
+        }
+        let officialNames: Set<String> = MockDataGenerator.officialExerciseNames
+
+        for exercise in exercises {
+            let currentPrimary: [MuscleGroup] = exercise.primaryMuscles
+            let currentSecondary: [MuscleGroup] = exercise.secondaryMuscles
+            let inferred: ResolvedExerciseInfo = inferredInfo(for: exercise)
+
+            // Solo se tocan los ejercicios en los que el hombro participa. El
+            // resto de músculos no cambia de clasificación.
+            let touchesShoulder: Bool = (currentPrimary + currentSecondary
+                + inferred.primaryMuscles + inferred.secondaryMuscles)
+                .contains { (muscle: MuscleGroup) -> Bool in
+                    return muscle.isShoulder
+                }
+            guard touchesShoulder else { continue }
+
+            // Un ejercicio propio puede llamarse igual que uno del catálogo.
+            // Solo las filas que guardaron el texto original del catálogo son
+            // candidatas; sin ese metadato el caso es ambiguo y se prioriza el
+            // dato del usuario.
+            let reference: CatalogClassificationReference = catalogClassificationReference(for: exercise)
+            let isOfficialName: Bool = officialNames.contains(ExerciseRules.normalizedName(exercise.name))
+            let isOfficialRow: Bool = reference.exists && isOfficialName
+
+            if isOfficialName && !isOfficialRow {
+                // Caso ambiguo: el nombre coincide con el catálogo pero no hay
+                // metadato de procedencia. Se conserva tal cual y se deja
+                // constancia para revisión manual (§SHOULDER 01.1, caso D).
+                print("[Migración] Clasificación ambigua conservada en «\(exercise.name)»: falta el texto original del catálogo.")
+            }
+
+            let newPrimary: [MuscleGroup]
+            let newSecondary: [MuscleGroup]
+
+            if isOfficialRow {
+                // Misma reconciliación que usa la migración v1: una sola
+                // política de procedencia para todas las rutas. Devuelve el
+                // secundario ya normalizado y sin duplicar el principal, así
+                // que aquí no se vuelve a normalizar.
+                let reconciled: ReconciledClassification = reconciledClassification(
+                    for: exercise,
+                    inferred: inferred,
+                    provenance: provenance[exercise.id] ?? .none
+                )
+                newPrimary = reconciled.primary
+                newSecondary = reconciled.secondary
+            } else {
+                newPrimary = currentPrimary
+                newSecondary = currentSecondary
+            }
+
+            // Sin condiciones `hasLegacy…`: una codificación antigua del hombro
+            // solo se reescribe si la reconciliación devuelve una clasificación
+            // distinta con procedencia demostrable. Un valor ambiguo sin
+            // evidencia suficiente se queda exactamente como estaba en su
+            // `raw`; los getters siguen interpretándolo.
+            if newPrimary != currentPrimary, let first: MuscleGroup = newPrimary.first {
+                exercise.primaryMusclesRaw = MuscleGroup.encodeList(newPrimary)
+                // El grupo objetivo sigue a la porción cuando el hombro es el
+                // músculo del ejercicio; el resto de grupos no se toca.
+                if exercise.muscleGroup.isShoulder {
+                    exercise.muscleGroupRaw = first.rawValue
+                }
+            }
+
+            if newSecondary != currentSecondary {
+                exercise.secondaryMusclesRaw = MuscleGroup.encodeList(newSecondary)
+            }
+        }
+
+        do {
+            try save(context)
+        } catch {
+            // Sin persistencia correcta no se marca la bandera: la migración
+            // se reintenta entera en el siguiente arranque. El contexto es
+            // exclusivo, así que deshacerlo no toca nada ajeno.
+            context.rollback()
+            print("Error migrando el deltoides a sus tres porciones: \(error)")
+            return false
+        }
+
+        defaults.set(true, forKey: deltoidSubdivisionMigrationFlagKey)
+        return true
+    }
+
+    /// Bandera del cálculo de la procedencia de las listas musculares.
+    public static let muscleProvenanceFlagKey: String = "didBackfillMuscleProvenance_v1"
+
+    /// Calcula una sola vez la procedencia de las dos listas de músculos de los
+    /// ejercicios que ya existían antes de SHOULDER 01.3.
+    ///
+    /// Debe ejecutarse **antes** de la v1 y la v2: compara el estado guardado
+    /// con el texto original del catálogo, y las migraciones reescriben ese
+    /// estado. Si se calculara después, una fila migrada legítimamente
+    /// parecería una elección manual.
+    ///
+    /// Criterios, aplicados por separado a cada lista:
+    /// 1. Con referencia de catálogo, la lista está personalizada cuando no
+    ///    coincide con ella (una lista vacía frente a una referencia no vacía
+    ///    es una supresión manual).
+    /// 2. Una codificación antigua del hombro cuya firma histórica coincide
+    ///    con la del catálogo **viene del catálogo**: no es personalización.
+    /// 3. Sin referencia de catálogo no se puede demostrar que una lista vacía
+    ///    sea «sin clasificar»: se marca para proteger la supresión manual. Las
+    ///    listas no vacías no se marcan porque ya están protegidas por
+    ///    `reconciledMuscleList` (sin procedencia no se reescribe nada) y
+    ///    marcarlas congelaría la inferencia de todo el catálogo sembrado, que
+    ///    nunca guardó el texto original.
+    @MainActor
+    public static func backfillMuscleProvenanceIfNeeded(
+        container: ModelContainer,
+        defaults: UserDefaults = .standard,
+        readProvenance: MuscleProvenanceBatchReader = ExerciseKnowledgeService.batchProvenanceReader,
+        save: (ModelContext) throws -> Void = { (context: ModelContext) in try context.save() }
+    ) -> Bool {
+        guard !defaults.bool(forKey: muscleProvenanceFlagKey) else { return true }
+
+        let context: ModelContext = makeMigrationContext(container)
+
+        let descriptor: FetchDescriptor<Exercise> = FetchDescriptor<Exercise>()
+        let exercises: [Exercise]
+        do {
+            exercises = try context.fetch(descriptor)
+        } catch {
+            print("Error leyendo los ejercicios para calcular su procedencia muscular: \(error)")
+            return false
+        }
+
+        let existing: [UUID: MuscleClassificationProvenance]
+        do {
+            existing = try readProvenance(context)
+        } catch {
+            // El backfill decide qué listas son manuales comparando lo guardado
+            // con el catálogo: sin esa lectura no puede escribir nada seguro.
+            context.rollback()
+            print("Error leyendo la procedencia muscular existente: \(error)")
+            return false
+        }
+
+        do {
+            for exercise in exercises {
+                // Una marca ya escrita (por ejemplo, por la interfaz) manda.
+                guard existing[exercise.id] == nil else { continue }
+
+                let inferred: ResolvedExerciseInfo = inferredInfo(for: exercise)
+                let reference: CatalogClassificationReference = catalogClassificationReference(for: exercise)
+
+                let flags: MuscleClassificationProvenance = MuscleClassificationProvenance(
+                    hasCustomPrimary: isCustomizedList(
+                        stored: exercise.primaryMuscles,
+                        storedRaw: exercise.primaryMusclesRaw,
+                        inferred: inferred.primaryMuscles,
+                        catalog: reference.primary
+                    ),
+                    hasCustomSecondary: isCustomizedList(
+                        stored: exercise.secondaryMuscles,
+                        storedRaw: exercise.secondaryMusclesRaw,
+                        inferred: inferred.secondaryMuscles,
+                        catalog: reference.secondary
+                    )
+                )
+
+                guard flags.isCustomized else { continue }
+                try MuscleProvenanceStore.setFlags(flags, for: exercise.id, in: context)
+            }
+        } catch {
+            // Una pasada incompleta no se persiste ni marca la bandera.
+            context.rollback()
+            print("Error guardando la procedencia de las listas musculares: \(error)")
+            return false
+        }
+
+        do {
+            try save(context)
+        } catch {
+            context.rollback()
+            print("Error persistiendo la procedencia de las listas musculares: \(error)")
+            return false
+        }
+
+        defaults.set(true, forKey: muscleProvenanceFlagKey)
+        return true
+    }
+
+    /// `true` si una lista guardada no puede demostrarse como la clasificación
+    /// original del catálogo.
+    static func isCustomizedList(
+        stored: [MuscleGroup],
+        storedRaw: String,
+        inferred: [MuscleGroup],
+        catalog: [MuscleGroup]?
+    ) -> Bool {
+        guard let catalog else {
+            return stored.isEmpty && !inferred.isEmpty
+        }
+
+        if stored == catalog { return false }
+
+        if MuscleGroup.usesLegacyShoulderEncoding(storedRaw) {
+            return MuscleGroup.legacySignature(stored) != MuscleGroup.legacySignature(catalog)
+        }
+
+        return true
+    }
+
+    /// Secuencia de arranque de las migraciones del catálogo.
+    ///
+    /// 1. Procedencia, sobre los datos anteriores a cualquier migración.
+    /// 2. v1.
+    /// 3. v2 **solo** si la v1 ha quedado persistida.
+    ///
+    /// Una migración que falla no marca su bandera, deja intactas las demás y
+    /// se reintenta en el siguiente arranque; la que sí terminó no se repite.
+    @MainActor
+    public static func runCatalogMigrationsIfNeeded(
+        container: ModelContainer,
+        defaults: UserDefaults = .standard,
+        readProvenance: MuscleProvenanceBatchReader = ExerciseKnowledgeService.batchProvenanceReader,
+        save: (ModelContext) throws -> Void = { (context: ModelContext) in try context.save() }
+    ) {
+        guard backfillMuscleProvenanceIfNeeded(
+            container: container,
+            defaults: defaults,
+            readProvenance: readProvenance,
+            save: save
+        ) else { return }
+        guard migrateExistingExercisesIfNeeded(
+            container: container,
+            defaults: defaults,
+            readProvenance: readProvenance,
+            save: save
+        ) else { return }
+        _ = migrateDeltoidSubdivisionsIfNeeded(
+            container: container,
+            defaults: defaults,
+            readProvenance: readProvenance,
+            save: save
+        )
+    }
+
+    /// Procedencia resultante de una edición manual, calculada por lista.
+    ///
+    /// - Una lista que no cambia conserva su marca: pulsar LISTO sin tocar nada
+    ///   no personaliza nada.
+    /// - Una lista que cambia queda personalizada, incluida la lista vacía.
+    /// - Si la lista final coincide con la clasificación original del catálogo
+    ///   (y esa referencia existe), la marca se retira: es la forma de
+    ///   restablecer la clasificación original sin añadir interfaz nueva.
+    public static func provenanceAfterEdit(
+        previousPrimary: [MuscleGroup],
+        finalPrimary: [MuscleGroup],
+        previousSecondary: [MuscleGroup],
+        finalSecondary: [MuscleGroup],
+        current: MuscleClassificationProvenance,
+        reference: CatalogClassificationReference
+    ) -> MuscleClassificationProvenance {
+        var updated: MuscleClassificationProvenance = current
+
+        if finalPrimary != previousPrimary {
+            updated.hasCustomPrimary = reference.primary.map { (catalog: [MuscleGroup]) -> Bool in
+                return catalog != finalPrimary
+            } ?? true
+        }
+
+        if finalSecondary != previousSecondary {
+            updated.hasCustomSecondary = reference.secondary.map { (catalog: [MuscleGroup]) -> Bool in
+                return catalog != finalSecondary
+            } ?? true
+        }
+
+        return updated
     }
 
     /// Bandera de la alineación del aviso de straps con la base de conocimiento.
@@ -153,28 +749,41 @@ public enum ExerciseKnowledgeService {
     }
 
     /// Reaplica el perfil por nombre, incluidos los textos biomecánicos.
+    ///
+    /// La clasificación muscular también pasa por la reconciliación contra la
+    /// procedencia del catálogo: un renombrado del catálogo no sobrescribe una
+    /// elección manual de músculos.
     @MainActor
-    public static func refreshKnowledge(for exercise: Exercise) {
+    public static func refreshKnowledge(
+        for exercise: Exercise,
+        provenance: MuscleClassificationProvenance
+    ) {
         let inferred: ResolvedExerciseInfo = inferredInfo(for: exercise)
-        apply(inferred, to: exercise, overwriteTexts: true)
+        apply(inferred, to: exercise, overwriteTexts: true, provenance: provenance)
     }
 
     /// Rellena los textos biomecánicos vacíos y realinea músculos y rango con el
-    /// perfil, sin sobrescribir los textos que el usuario ya tenga escritos. Lo
-    /// usa la unificación de ejercicios al renombrar un duplicado.
+    /// perfil, sin sobrescribir los textos que el usuario ya tenga escritos ni
+    /// sus clasificaciones manuales. Lo usa la unificación de ejercicios al
+    /// renombrar un duplicado.
     @MainActor
-    public static func fillMissingKnowledge(for exercise: Exercise) {
+    public static func fillMissingKnowledge(
+        for exercise: Exercise,
+        provenance: MuscleClassificationProvenance
+    ) {
         let inferred: ResolvedExerciseInfo = inferredInfo(for: exercise)
-        apply(inferred, to: exercise, overwriteTexts: false)
+        apply(inferred, to: exercise, overwriteTexts: false, provenance: provenance)
     }
 
     private static func apply(
         _ info: ResolvedExerciseInfo,
         to exercise: Exercise,
-        overwriteTexts: Bool
+        overwriteTexts: Bool,
+        provenance: MuscleClassificationProvenance
     ) {
-        exercise.primaryMuscles = info.primaryMuscles
-        exercise.secondaryMuscles = info.secondaryMuscles
+        // Los músculos nunca se escriben en crudo: toda ruta que actualice el
+        // conocimiento pasa por la reconciliación de procedencia.
+        applyReconciledMuscles(for: exercise, inferred: info, provenance: provenance)
         exercise.isCompound = info.isCompound
 
         if !exercise.hasCustomRequiresStraps {
@@ -271,16 +880,20 @@ public enum ExerciseKnowledgeService {
     private static func defaultSecondaryMuscles(for primary: MuscleGroup) -> [MuscleGroup] {
         switch primary {
         case .chest:
-            return [.frontShoulders, .triceps]
+            // El hombro participa como secundario con su identidad general: no
+            // se asigna una porción artificial.
+            return [.shoulder, .triceps]
         case .upperBack:
-            return [.rearShoulders, .biceps]
+            return [.shoulder, .biceps]
         case .lats:
             return [.biceps, .upperBack]
         case .lowerBack:
             return [.glutes, .hamstrings]
-        case .frontShoulders:
+        case .deltoidAnterior, .shoulder:
             return [.triceps, .upperBack]
-        case .rearShoulders:
+        case .deltoidLateral:
+            return [.upperBack]
+        case .deltoidPosterior:
             return [.upperBack, .forearms]
         case .biceps:
             return [.forearms]
@@ -306,7 +919,7 @@ public enum ExerciseKnowledgeService {
     }
 
     private static var compoundGroups: Set<MuscleGroup> {
-        return [.chest, .upperBack, .lats, .lowerBack, .frontShoulders, .quads, .hamstrings, .glutes]
+        return [.chest, .upperBack, .lats, .lowerBack, .deltoidAnterior, .quads, .hamstrings, .glutes]
     }
 
     // MARK: Textos del fallback por equipamiento
@@ -425,7 +1038,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["press cerrado", "press banca cerrado", "close grip", "jm press"],
             primary: [.triceps],
-            secondary: [.chest, .frontShoulders],
+            secondary: [.chest, .shoulder],
             compound: true,
             straps: false,
             good: "Es el ejercicio de tríceps con mayor capacidad de carga: permite mover peso como un patrón multiarticular y progresar en fuerza de extensión de codo.",
@@ -436,7 +1049,7 @@ public enum ExerciseKnowledgeService {
         // "Aperturas inversas" debe resolverse antes que "aperturas" de pecho.
         make(
             keywords: ["reverse fly", "pajaros", "aperturas inversas", "deltoide posterior", "rear delt", "posterior fly"],
-            primary: [.rearShoulders],
+            primary: [.deltoidPosterior],
             secondary: [.upperBack],
             compound: false,
             straps: false,
@@ -452,7 +1065,7 @@ public enum ExerciseKnowledgeService {
                 "elevaciones laterales en maquina", "elevaciones laterales maquina",
                 "elevacion lateral en maquina", "machine lateral raise", "lateral raise en maquina"
             ],
-            primary: [.frontShoulders],
+            primary: [.deltoidLateral],
             secondary: [.upperBack],
             compound: false,
             straps: false,
@@ -470,7 +1083,7 @@ public enum ExerciseKnowledgeService {
                 "triceps sobre la cabeza"
             ],
             primary: [.triceps],
-            secondary: [.frontShoulders],
+            secondary: [.shoulder],
             compound: false,
             straps: false,
             good: "Al llevar el brazo por encima de la cabeza la porción larga del tríceps trabaja en su máxima longitud, un estímulo que el pushdown no alcanza.",
@@ -500,7 +1113,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["press banca inclinado", "press inclinado", "incline press", "incline bench"],
             primary: [.chest],
-            secondary: [.frontShoulders, .triceps],
+            secondary: [.shoulder, .triceps],
             compound: true,
             straps: false,
             good: "Prioriza la porción clavicular del pectoral con un perfil de resistencia estable y cargas progresables, sobre todo en Multipower donde la trayectoria es fija.",
@@ -511,7 +1124,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["press banca", "bench press", "press plano", "press de banca"],
             primary: [.chest],
-            secondary: [.frontShoulders, .triceps],
+            secondary: [.shoulder, .triceps],
             compound: true,
             straps: false,
             good: "Es el mayor estímulo mecánico para el pectoral con cargas progresables: el perfil de resistencia del press plano es muy estable y permite medir la sobrecarga semana a semana.",
@@ -522,7 +1135,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["press declinado", "press banca declinado", "decline press"],
             primary: [.chest],
-            secondary: [.triceps, .frontShoulders],
+            secondary: [.triceps, .shoulder],
             compound: true,
             straps: false,
             good: "El banco declinado alarga el recorrido útil del pectoral y concentra la tensión en la porción esternocostal con una posición de hombro más protegida.",
@@ -533,7 +1146,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["fondos", "paralelas", "dips", "fondos en paralelas"],
             primary: [.chest],
-            secondary: [.triceps, .frontShoulders],
+            secondary: [.triceps, .shoulder],
             compound: true,
             straps: false,
             good: "Trabaja el pectoral con el peso corporal en un patrón de empuje descendente que también exige mucho al tríceps y a la estabilidad escapular.",
@@ -544,7 +1157,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["cable fly", "aperturas", "pec deck", "pec-deck", "cruces de polea", "contractor", "seated fly", "aperturas con mancuerna", "aperturas en polea"],
             primary: [.chest],
-            secondary: [.frontShoulders],
+            secondary: [.shoulder],
             compound: false,
             straps: false,
             good: "Aísla el pectoral con tensión constante en el punto de máxima contracción y permite un estiramiento controlado sin perder carga en el recorrido.",
@@ -554,7 +1167,7 @@ public enum ExerciseKnowledgeService {
         ),
         make(
             keywords: ["press militar", "shoulder press", "press hombro", "press de hombro", "press arnold", "arnold press", "press hombros", "push press"],
-            primary: [.frontShoulders],
+            primary: [.deltoidAnterior],
             secondary: [.triceps, .upperBack, .abs],
             compound: true,
             straps: false,
@@ -565,7 +1178,7 @@ public enum ExerciseKnowledgeService {
         ),
         make(
             keywords: ["elevaciones laterales", "elevacion lateral", "lateral raise", "vuelo lateral", "vuelos laterales"],
-            primary: [.frontShoulders],
+            primary: [.deltoidLateral],
             secondary: [.upperBack],
             compound: false,
             straps: false,
@@ -576,7 +1189,7 @@ public enum ExerciseKnowledgeService {
         ),
         make(
             keywords: ["elevaciones frontales", "elevacion frontal", "front raise"],
-            primary: [.frontShoulders],
+            primary: [.deltoidAnterior],
             secondary: [.upperBack],
             compound: false,
             straps: false,
@@ -587,7 +1200,7 @@ public enum ExerciseKnowledgeService {
         ),
         make(
             keywords: ["face pull", "jalon a la cara", "tiron a la cara"],
-            primary: [.rearShoulders],
+            primary: [.deltoidPosterior],
             secondary: [.upperBack, .forearms],
             compound: false,
             straps: false,
@@ -602,7 +1215,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["remo al menton", "upright row"],
             primary: [.upperBack],
-            secondary: [.frontShoulders, .biceps],
+            secondary: [.shoulder, .biceps],
             compound: false,
             straps: false,
             good: "Estímulo directo del trapecio y del deltoides lateral en un recorrido corto que permite acumular tensión en la espalda alta.",
@@ -613,7 +1226,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["remo pendlay", "pendlay", "remo con pecho apoyado", "remo en maquina", "remo maquina", "remo apoyado", "seated row", "remo sentado"],
             primary: [.upperBack],
-            secondary: [.lats, .biceps, .rearShoulders],
+            secondary: [.lats, .biceps, .shoulder],
             compound: true,
             straps: true,
             good: "La espalda media trabaja con el torso estabilizado, lo que permite tirar cerca del fallo con un recorrido estable y una gran conexión con el dorsal.",
@@ -624,7 +1237,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["dominadas", "pull up", "pull-up", "tracciones en barra"],
             primary: [.lats],
-            secondary: [.biceps, .upperBack, .rearShoulders],
+            secondary: [.biceps, .upperBack, .shoulder],
             compound: true,
             straps: true,
             good: "Ejercicio de tracción con peso corporal que combina dorsal, espalda media y agarre con una gran transferencia a la fuerza relativa.",
@@ -635,7 +1248,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["jalon", "pulldown", "pull down", "pull-down", "traccion vertical"],
             primary: [.lats],
-            secondary: [.biceps, .upperBack, .rearShoulders],
+            secondary: [.biceps, .upperBack, .shoulder],
             compound: true,
             straps: true,
             good: "Trabaja el dorsal en aducción desde un estiramiento largo y con tensión mantenida: excelente para acumular volumen de espalda sin cargar la lumbar.",
@@ -657,7 +1270,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["remo", "row"],
             primary: [.lats],
-            secondary: [.upperBack, .biceps, .rearShoulders, .lowerBack],
+            secondary: [.upperBack, .biceps, .shoulder, .lowerBack],
             compound: true,
             straps: true,
             good: "Carga alta en el plano horizontal con gran estímulo para dorsal y espalda media, y buena transferencia a la fuerza general y a la postura.",
@@ -930,7 +1543,7 @@ public enum ExerciseKnowledgeService {
         make(
             keywords: ["plancha frontal", "plancha abdominal", "plancha isometrica", "front plank", "plancha"],
             primary: [.abs],
-            secondary: [.frontShoulders, .glutes, .lowerBack],
+            secondary: [.shoulder, .glutes, .lowerBack],
             compound: false,
             straps: false,
             good: "Isométrico de anti-extensión que enseña al core a mantener la pelvis neutra bajo tensión, justo lo que necesita la lumbar en sentadilla y peso muerto.",

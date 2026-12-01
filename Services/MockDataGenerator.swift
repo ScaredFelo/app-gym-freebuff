@@ -105,7 +105,10 @@ public final class MockDataGenerator {
                 legacy.name = "Curl en mancuerna"
                 names.remove(legacyKey)
                 names.insert(renamedKey)
-                ExerciseKnowledgeService.refreshKnowledge(for: legacy)
+                ExerciseKnowledgeService.refreshKnowledge(
+                    for: legacy,
+                    provenance: try MuscleProvenanceStore.flags(for: legacy.id, in: context)
+                )
             }
 
             for definition in catalog where !names.contains(normalize(definition.name)) {
@@ -282,7 +285,7 @@ public final class MockDataGenerator {
             var exercises: [Exercise] = try context.fetch(descriptor)
 
             for legacy in legacyNames {
-                renameLegacyExercise(legacy, exercises: &exercises)
+                try renameLegacyExercise(legacy, exercises: &exercises, context: context)
             }
 
             ensureTableExercisesExist(context: context, exercises: &exercises)
@@ -296,10 +299,16 @@ public final class MockDataGenerator {
         }
     }
 
+    /// Renombra un ejercicio heredado y refresca su conocimiento.
+    ///
+    /// - Throws: `MuscleProvenanceError` si no se puede leer su procedencia. El
+    ///   nombre no se cambia en ese caso: refrescar sin saber qué listas son
+    ///   manuales podría sobrescribirlas.
     private static func renameLegacyExercise(
         _ legacy: (old: String, new: String, equipment: EquipmentType),
-        exercises: inout [Exercise]
-    ) {
+        exercises: inout [Exercise],
+        context: ModelContext
+    ) throws {
         let oldKey: String = normalize(legacy.old)
         let newKey: String = normalize(legacy.new)
         guard let exercise: Exercise = exercises.first(where: { (candidate: Exercise) -> Bool in
@@ -311,8 +320,12 @@ public final class MockDataGenerator {
         }
 
         if !alreadyExists {
+            let provenance: MuscleClassificationProvenance = try MuscleProvenanceStore.flags(
+                for: exercise.id,
+                in: context
+            )
             exercise.name = legacy.new
-            ExerciseKnowledgeService.refreshKnowledge(for: exercise)
+            ExerciseKnowledgeService.refreshKnowledge(for: exercise, provenance: provenance)
         }
         if !exercise.hasCustomEquipment {
             exercise.equipmentType = legacy.equipment
@@ -443,6 +456,17 @@ public final class MockDataGenerator {
     }
 
     // MARK: Construcción
+
+    /// Nombres normalizados de los ejercicios oficiales del catálogo. La
+    /// reclasificación del deltoides solo actúa sobre estos: un ejercicio
+    /// personalizado conserva la clasificación que eligió el usuario.
+    public static var officialExerciseNames: Set<String> {
+        var names: Set<String> = []
+        for definition in catalog {
+            names.insert(ExerciseRules.normalizedName(definition.name))
+        }
+        return names
+    }
 
     private static func makeExercise(from definition: CatalogExerciseDefinition) -> Exercise {
         let info: ResolvedExerciseInfo = ExerciseKnowledgeService.inferredInfo(

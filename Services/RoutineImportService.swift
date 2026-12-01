@@ -490,9 +490,22 @@ enum RoutineImportService {
         let key: String = equivalenceKey(for: shared.name)
         let muscle: String = shared.muscleGroupRaw
         let equipment: String = shared.equipmentTypeRaw
+        // Una rutina compartida con la clasificación antigua («Deltoides
+        // anterior / lateral») es el mismo hombro que la nueva estructura. Se
+        // compara por identidad anatómica para no crear un duplicado.
+        let sharedMuscle: MuscleGroup? = MuscleGroup.mappedValue(for: muscle)
 
         let matches: [Exercise] = localExercises.filter { exercise in
-            return exercise.muscleGroupRaw == muscle
+            let localMuscle: MuscleGroup? = MuscleGroup.mappedValue(for: exercise.muscleGroupRaw)
+            let sameMuscle: Bool
+            if let sharedMuscle, let localMuscle {
+                sameMuscle = localMuscle == sharedMuscle
+                    || (localMuscle.isShoulder && sharedMuscle.isShoulder)
+            } else {
+                sameMuscle = exercise.muscleGroupRaw == muscle
+            }
+
+            return sameMuscle
                 && exercise.equipmentTypeRaw == equipment
                 && equivalenceKey(for: exercise.name) == key
         }

@@ -1,14 +1,29 @@
 import SwiftUI
+import SwiftData
 
 // MARK: - Gráfica horizontal de volumen semanal
 
 /// Barras horizontales de series completadas por grupo muscular en los
-/// últimos 7 días. Cada barra se divide en dos segmentos medidos con la misma
+/// últimos 7 días. Cada barra se divide en segmentos medidos con la misma
 /// escala: amarillo para las series objetivo y azul para las secundarias.
+///
+/// El hombro es un único músculo con tres porciones, así que ocupa **una sola
+/// fila** con cuatro categorías: deltoides anterior, lateral, posterior y el
+/// trabajo general del hombro (secundario).
 /// Mantiene la estética táctica: barras finas, esquinas biseladas y contador
 /// monospaciado.
 struct WeeklyMuscleVolumeBarChart: View {
+    @Environment(\.modelContext) private var modelContext
+
     let sessions: [WorkoutSession]
+    /// Marcas de procedencia persistidas. La gráfica tiene que respetar la
+    /// clasificación efectiva: un secundario que el usuario eliminó a mano no
+    /// puede seguir sumando volumen.
+    ///
+    /// `@Query` no expone el error de su lectura, así que las marcas se cargan
+    /// con `ModelContext.fetch` (que lanza) y su estado se guarda aquí: un
+    /// fallo no puede leerse como «sin personalización».
+    @State private var provenance: MuscleProvenanceSnapshot = .loading
 
     private static let labelWidth: CGFloat = 118.0
     private static let barHeight: CGFloat = 22.0
@@ -19,8 +34,6 @@ struct WeeklyMuscleVolumeBarChart: View {
     private static let cardioReferenceMinutes: Int = 150
 
     var body: some View {
-        let items: [WeeklyMuscleVolumeItem] = computeItems()
-
         VStack(alignment: .leading, spacing: 8.0) {
             Text("VOLUMEN SEMANAL // SERIES Y MINUTOS DE CARDIO")
                 .font(EndfieldFont.label(9.0, weight: .bold))
@@ -29,45 +42,104 @@ struct WeeklyMuscleVolumeBarChart: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.55)
 
-            VStack(spacing: Self.barSpacing) {
-                ForEach(items) { (item: WeeklyMuscleVolumeItem) in
-                    WeeklyMuscleVolumeRow(
-                        item: item,
-                        labelWidth: Self.labelWidth,
-                        barHeight: Self.barHeight
-                    )
+            if let items: [WeeklyMuscleVolumeItem] = computeItems() {
+                VStack(spacing: Self.barSpacing) {
+                    ForEach(items) { (item: WeeklyMuscleVolumeItem) in
+                        WeeklyMuscleVolumeRow(
+                            item: item,
+                            labelWidth: Self.labelWidth,
+                            barHeight: Self.barHeight
+                        )
+                    }
                 }
+            } else {
+                // Sin procedencia legible no se pinta volumen: contar los
+                // músculos inferidos devolvería los que el usuario quitó.
+                Text("VOLUMEN NO DISPONIBLE")
+                    .font(EndfieldFont.mono(9.0, weight: .semibold))
+                    .foregroundStyle(EndfieldPalette.accentRed)
+
+                Text("No se pudo leer la personalización muscular, así que no se ha calculado el volumen para no contar músculos que quitaste a mano.")
+                    .font(EndfieldFont.label(8.0))
+                    .foregroundStyle(EndfieldPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        .task {
+            provenance = MuscleProvenanceStore.snapshot(in: modelContext)
         }
     }
 
     // MARK: Cálculo
 
-    /// Compone una fila por grupo muscular con las series objetivo y
-    /// secundarias de la semana, y otra para los minutos de cardio. Devuelve
+    /// Compone una fila por grupo muscular y otra para los minutos de cardio.
+    /// El hombro aparece una sola vez con sus cuatro categorías. Devuelve
     /// siempre todos los grupos, incluidos los que van a 0.
-    private func computeItems() -> [WeeklyMuscleVolumeItem] {
-        let summary: WeeklyMuscleVolumeSummary = WeeklyMuscleVolumeService.summary(sessions: sessions)
+    private func computeItems() -> [WeeklyMuscleVolumeItem]? {
+        // La procedencia es obligatoria en el cálculo: sin una lectura correcta
+        // no hay volumen, en lugar de un volumen calculado como si no hubiera
+        // personalizaciones.
+        guard let provenanceMap: [UUID: MuscleClassificationProvenance] = provenance.map else {
+            return nil
+        }
+        let summary: WeeklyMuscleVolumeSummary = WeeklyMuscleVolumeService.summary(
+            sessions: sessions,
+            provenance: provenanceMap
+        )
         // Las series comparten una única escala; el cardio mantiene la suya en
         // minutos y no se mezcla con los contadores musculares.
         let minutesScale: Int = max(Self.cardioReferenceMinutes, summary.cardioMinutes)
 
-        return MuscleGroup.allCases.map { (group: MuscleGroup) -> WeeklyMuscleVolumeItem in
+        return MuscleGroup.progressRows.map { (group: MuscleGroup) -> WeeklyMuscleVolumeItem in
             if group == .cardio {
                 return WeeklyMuscleVolumeItem(
                     group: group,
-                    primaryValue: summary.cardioMinutes,
-                    secondaryValue: 0,
+                    categories: [
+                        WeeklyMuscleVolumeItemCategory(muscle: .cardio, role: .primary, value: summary.cardioMinutes)
+                    ],
                     unitSuffix: " min",
                     scale: minutesScale
+                )
+            }
+
+            if group == .shoulder {
+                let shoulder: ShoulderDeltoidVolume = summary.shoulderVolume
+                return WeeklyMuscleVolumeItem(
+                    group: group,
+                    categories: [
+                        WeeklyMuscleVolumeItemCategory(
+                            muscle: .deltoidAnterior,
+                            role: .primary,
+                            value: shoulder.anteriorSets
+                        ),
+                        WeeklyMuscleVolumeItemCategory(
+                            muscle: .deltoidLateral,
+                            role: .primary,
+                            value: shoulder.lateralSets
+                        ),
+                        WeeklyMuscleVolumeItemCategory(
+                            muscle: .deltoidPosterior,
+                            role: .primary,
+                            value: shoulder.posteriorSets
+                        ),
+                        WeeklyMuscleVolumeItemCategory(
+                            muscle: .shoulder,
+                            role: .secondary,
+                            value: shoulder.secondarySets
+                        )
+                    ],
+                    unitSuffix: "",
+                    scale: summary.maxTotalSets
                 )
             }
 
             let volume: MuscleSetVolume = summary.volume(for: group)
             return WeeklyMuscleVolumeItem(
                 group: group,
-                primaryValue: volume.primarySets,
-                secondaryValue: volume.secondarySets,
+                categories: [
+                    WeeklyMuscleVolumeItemCategory(muscle: group, role: .primary, value: volume.primarySets),
+                    WeeklyMuscleVolumeItemCategory(muscle: group, role: .secondary, value: volume.secondarySets)
+                ],
                 unitSuffix: "",
                 scale: summary.maxTotalSets
             )
@@ -77,12 +149,24 @@ struct WeeklyMuscleVolumeBarChart: View {
 
 // MARK: - Modelo de fila
 
+/// Una categoría de la fila: qué músculo o porción representa, con qué papel y
+/// cuántas series cuenta.
+struct WeeklyMuscleVolumeItemCategory: Equatable {
+    enum Role: Equatable {
+        case primary
+        case secondary
+    }
+
+    let muscle: MuscleGroup
+    let role: Role
+    let value: Int
+}
+
 struct WeeklyMuscleVolumeItem: Identifiable {
     let group: MuscleGroup
-    /// Series objetivo (segmento amarillo) o, en cardio, minutos acumulados.
-    let primaryValue: Int
-    /// Series secundarias (segmento azul). El cardio siempre es 0.
-    let secondaryValue: Int
+    /// Categorías de la fila, en orden de dibujo. El hombro usa cuatro; el
+    /// resto de grupos, dos (objetivo y secundarias).
+    let categories: [WeeklyMuscleVolumeItemCategory]
     /// Sufijo de la unidad cuando el valor no son series (` min`).
     let unitSuffix: String
     /// Escala compartida de la barra: el mayor volumen combinado de la semana.
@@ -92,8 +176,16 @@ struct WeeklyMuscleVolumeItem: Identifiable {
         return group.rawValue
     }
 
+    var values: [Int] {
+        return categories.map { (category: WeeklyMuscleVolumeItemCategory) -> Int in
+            return max(category.value, 0)
+        }
+    }
+
     var totalValue: Int {
-        return max(0, primaryValue) + max(0, secondaryValue)
+        return values.reduce(0) { (partial: Int, value: Int) -> Int in
+            return partial + value
+        }
     }
 }
 
@@ -111,6 +203,21 @@ struct WeeklyMuscleVolumeRow: View {
         green: 141.0 / 255.0,
         blue: 255.0 / 255.0
     )
+    /// Azul de la porción lateral del deltoides: más claro que el de las
+    /// series secundarias para distinguirlo sobre el fondo oscuro.
+    private static let lateralDeltoidColor: Color = Color(
+        red: 64.0 / 255.0,
+        green: 170.0 / 255.0,
+        blue: 255.0 / 255.0
+    )
+    /// Morado de la porción posterior del deltoides.
+    private static let posteriorDeltoidColor: Color = Color(
+        red: 176.0 / 255.0,
+        green: 120.0 / 255.0,
+        blue: 255.0 / 255.0
+    )
+    /// Gris del trabajo general del hombro (series secundarias).
+    private static let shoulderSecondaryColor: Color = Color(white: 0.62)
 
     var body: some View {
         HStack(spacing: 8.0) {
@@ -123,30 +230,11 @@ struct WeeklyMuscleVolumeRow: View {
 
             GeometryReader { (proxy: GeometryProxy) in
                 let available: CGFloat = max(proxy.size.width, 0.0)
-                let widths: WeeklyMuscleVolumeBarWidths = WeeklyMuscleVolumeBarWidths.widths(
-                    available: available,
-                    primarySets: item.primaryValue,
-                    secondarySets: item.secondaryValue,
-                    maxTotalSets: item.scale
-                )
-                let placement: WeeklyMuscleVolumeLabelPlacement = WeeklyMuscleVolumeLabelLayout.placement(
-                    available: available,
-                    widths: widths,
-                    primaryValue: item.primaryValue,
-                    secondaryValue: item.secondaryValue,
-                    primaryUnitSuffix: item.unitSuffix
-                )
 
-                ZStack(alignment: .leading) {
-                    ChamferedRectangle(cut: 2.0)
-                        .fill(EndfieldPalette.bgElevated)
-
-                    filledSegments(widths: widths)
-
-                    ChamferedRectangle(cut: 2.0)
-                        .stroke(EndfieldPalette.borderSubtle, lineWidth: 1.0)
-
-                    valueLabels(placement: placement)
+                if item.categories.count == 2 {
+                    twoSegmentBar(available: available)
+                } else {
+                    segmentedBar(available: available)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -154,39 +242,63 @@ struct WeeklyMuscleVolumeRow: View {
         }
     }
 
-    // MARK: Segmentos
+    // MARK: Dos segmentos (resto de grupos)
 
-    /// Amarillo y azul pegados, sin separación: la barra se recorta una sola
-    /// vez con el bisel de la pista para que el empalme no deje hueco.
     @ViewBuilder
-    private func filledSegments(widths: WeeklyMuscleVolumeBarWidths) -> some View {
-        if widths.total > 0.0 {
-            HStack(spacing: 0.0) {
-                if widths.primary > 0.0 {
-                    Rectangle()
-                        .fill(EndfieldPalette.accentYellow)
-                        .frame(width: widths.primary)
-                }
+    private func twoSegmentBar(available: CGFloat) -> some View {
+        let primaryValue: Int = item.categories[0].value
+        let secondaryValue: Int = item.categories[1].value
+        let widths: WeeklyMuscleVolumeBarWidths = WeeklyMuscleVolumeBarWidths.widths(
+            available: available,
+            primarySets: primaryValue,
+            secondarySets: secondaryValue,
+            maxTotalSets: item.scale
+        )
+        let placement: WeeklyMuscleVolumeLabelPlacement = WeeklyMuscleVolumeLabelLayout.placement(
+            available: available,
+            widths: widths,
+            primaryValue: primaryValue,
+            secondaryValue: secondaryValue,
+            primaryUnitSuffix: item.unitSuffix
+        )
 
-                if widths.secondary > 0.0 {
-                    Rectangle()
-                        .fill(Self.secondarySegmentColor)
-                        .frame(width: widths.secondary)
+        ZStack(alignment: .leading) {
+            track
+
+            if widths.total > 0.0 {
+                HStack(spacing: 0.0) {
+                    if widths.primary > 0.0 {
+                        Rectangle()
+                            .fill(segmentColor(for: item.categories[0]))
+                            .frame(width: widths.primary)
+                    }
+
+                    if widths.secondary > 0.0 {
+                        Rectangle()
+                            .fill(segmentColor(for: item.categories[1]))
+                            .frame(width: widths.secondary)
+                    }
                 }
+                .frame(height: barHeight)
+                .clipShape(ChamferedRectangle(cut: 2.0))
             }
-            .frame(height: barHeight)
-            .clipShape(ChamferedRectangle(cut: 2.0))
+
+            frameBorder
+
+            twoSegmentLabels(placement: placement, primaryValue: primaryValue, secondaryValue: secondaryValue)
         }
     }
 
-    // MARK: Números
-
     @ViewBuilder
-    private func valueLabels(placement: WeeklyMuscleVolumeLabelPlacement) -> some View {
+    private func twoSegmentLabels(
+        placement: WeeklyMuscleVolumeLabelPlacement,
+        primaryValue: Int,
+        secondaryValue: Int
+    ) -> some View {
         if item.totalValue <= 0 {
             // Semana sin volumen: pista vacía y el cero en el patrón de siempre.
             valueLabel(
-                text: "\(item.primaryValue)\(item.unitSuffix)",
+                text: "\(primaryValue)\(item.unitSuffix)",
                 offset: 8.0,
                 tint: EndfieldPalette.textPrimary,
                 isInside: false,
@@ -195,9 +307,9 @@ struct WeeklyMuscleVolumeRow: View {
         } else {
             if let offset: CGFloat = placement.primaryOffset {
                 valueLabel(
-                    text: "\(item.primaryValue)\(item.unitSuffix)",
+                    text: "\(primaryValue)\(item.unitSuffix)",
                     offset: offset,
-                    tint: EndfieldPalette.accentYellow,
+                    tint: segmentColor(for: item.categories[0]),
                     isInside: placement.primaryInside,
                     drawsBackground: !placement.primaryInside
                 )
@@ -205,13 +317,98 @@ struct WeeklyMuscleVolumeRow: View {
 
             if let offset: CGFloat = placement.secondaryOffset {
                 valueLabel(
-                    text: "\(item.secondaryValue)",
+                    text: "\(secondaryValue)",
                     offset: offset,
-                    tint: Self.secondarySegmentColor,
+                    tint: segmentColor(for: item.categories[1]),
                     isInside: placement.secondaryInside,
                     drawsBackground: !placement.secondaryInside
                 )
             }
+        }
+    }
+
+    // MARK: Varias categorías (fila de hombro)
+
+    @ViewBuilder
+    private func segmentedBar(available: CGFloat) -> some View {
+        let values: [Int] = item.values
+        let widths: WeeklyMuscleVolumeSegmentedWidths = WeeklyMuscleVolumeSegmentedWidths.widths(
+            available: available,
+            values: values,
+            maxTotalSets: item.scale
+        )
+        let labels: [WeeklyMuscleVolumeSegmentLabel] = WeeklyMuscleVolumeSegmentLabelLayout.labels(
+            available: available,
+            widths: widths.segmentWidths,
+            values: values,
+            unitSuffix: item.unitSuffix
+        )
+
+        ZStack(alignment: .leading) {
+            track
+
+            if widths.total > 0.0 {
+                HStack(spacing: 0.0) {
+                    ForEach(Array(widths.segmentWidths.indices), id: \.self) { (index: Int) in
+                        Rectangle()
+                            .fill(segmentColor(for: item.categories[index]))
+                            .frame(width: widths.segmentWidths[index])
+                    }
+                }
+                .frame(height: barHeight)
+                .clipShape(ChamferedRectangle(cut: 2.0))
+            }
+
+            frameBorder
+
+            if item.totalValue <= 0 {
+                valueLabel(
+                    text: "0",
+                    offset: 8.0,
+                    tint: EndfieldPalette.textPrimary,
+                    isInside: false,
+                    drawsBackground: false
+                )
+            } else {
+                ForEach(labels, id: \.index) { (label: WeeklyMuscleVolumeSegmentLabel) in
+                    valueLabel(
+                        text: "\(item.categories[label.index].value)",
+                        offset: label.offset,
+                        tint: segmentColor(for: item.categories[label.index]),
+                        isInside: label.isInside,
+                        drawsBackground: !label.isInside
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: Piezas compartidas
+
+    private var track: some View {
+        ChamferedRectangle(cut: 2.0)
+            .fill(EndfieldPalette.bgElevated)
+    }
+
+    private var frameBorder: some View {
+        ChamferedRectangle(cut: 2.0)
+            .stroke(EndfieldPalette.borderSubtle, lineWidth: 1.0)
+    }
+
+    /// Color de una categoría. Las porciones del deltoides tienen color propio;
+    /// el trabajo general del hombro usa el gris de las series secundarias.
+    private func segmentColor(for category: WeeklyMuscleVolumeItemCategory) -> Color {
+        if category.role == .secondary {
+            return category.muscle.isShoulder ? Self.shoulderSecondaryColor : Self.secondarySegmentColor
+        }
+
+        switch category.muscle {
+        case .deltoidLateral:
+            return Self.lateralDeltoidColor
+        case .deltoidPosterior:
+            return Self.posteriorDeltoidColor
+        default:
+            return EndfieldPalette.accentYellow
         }
     }
 

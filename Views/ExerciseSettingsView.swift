@@ -10,19 +10,30 @@ struct ExerciseSettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
 
-    @Bindable var exercise: Exercise
-
-    @State private var isCompound: Bool = true
-    @State private var requiresStraps: Bool = false
-    @State private var primaryMuscles: [MuscleGroup] = []
-    @State private var secondaryMuscles: [MuscleGroup] = []
-    @State private var whyGoodExercise: String = ""
-    @State private var whyBadExercise: String = ""
-    @State private var whenRecommended: String = ""
-    @State private var whenNotRecommended: String = ""
-    @State private var notes: String = ""
-    @State private var initialRequiresStraps: Bool = false
+    /// Solo identifica el registro y permite leer los valores iniciales con
+    /// los que se precarga la inferencia del catálogo. Ninguna edición escribe
+    /// en este objeto: todo ocurre en `draft`.
+    private let exercise: Exercise
+    /// Copia editable completa. El ejercicio persistido queda intacto hasta
+    /// que el servicio confirme el guardado; cancelar solo descarta este valor.
+    @State private var draft: ExerciseSettingsDraft
+    /// Marcas de procedencia persistidas. Se cargan en lote con
+    /// `ModelContext.fetch` (que propaga errores) en lugar de `@Query`, que no
+    /// expone el fallo de su lectura: una consulta fallida no puede
+    /// confundirse con «sin personalización».
+    @State private var provenance: MuscleProvenanceSnapshot = .loading
+    /// Estado del guardado: evita ejecuciones simultáneas y permite mostrar el
+    /// error sin cerrar la pantalla.
+    @State private var saveState: ExerciseSettingsSaveState = .idle
+    /// Fallo al leer la procedencia al abrir la ficha. Bloquea el guardado
+    /// hasta que una lectura correcta permita precargar con garantías.
+    @State private var loadError: String? = nil
     @State private var didLoadValues: Bool = false
+
+    init(exercise: Exercise) {
+        self.exercise = exercise
+        _draft = State(initialValue: ExerciseSettingsDraft(exercise: exercise))
+    }
 
     var body: some View {
         NavigationStack {
@@ -31,6 +42,10 @@ struct ExerciseSettingsView: View {
 
                 ScrollView {
                     LazyVStack(spacing: 14.0) {
+                        if let loadError {
+                            provenanceUnavailablePanel(message: loadError)
+                        }
+
                         identityPanel
                         configurationPanel
                         executionPanel
@@ -38,7 +53,7 @@ struct ExerciseSettingsView: View {
                         biomechanicsPanel
                         notesPanel
 
-                        if requiresStraps {
+                        if draft.requiresStraps {
                             strapsPanel
                         }
 
@@ -62,16 +77,70 @@ struct ExerciseSettingsView: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("LISTO") {
+                    Button(saveState.isSaving ? "GUARDANDO" : "LISTO") {
                         saveChanges()
-                        dismiss()
                     }
                     .fontWeight(.bold)
+                    .disabled(!canSave)
                 }
             }
             .onAppear(perform: loadResolvedValues)
+            // Un fallo de guardado deja la ficha abierta con el borrador
+            // intacto: LISTO nunca cierra la pantalla antes de confirmar.
+            .alert("No se ha podido guardar", isPresented: showsSaveError) {
+                Button("REINTENTAR") { saveChanges() }
+                Button("CANCELAR", role: .cancel) { saveState.dismissFailure() }
+            } message: {
+                Text(saveErrorMessage)
+            }
         }
         .presentationDetents([.large])
+    }
+
+    // MARK: - Estado del guardado
+
+    private var canSave: Bool {
+        return didLoadValues && loadError == nil && !saveState.isSaving
+    }
+
+    /// Visibilidad de la alerta ligada al estado: la alerta solo se cierra
+    /// cuando el propio estado deja de ser `.failed` (CANCELAR o un reintento
+    /// que ya ha terminado), nunca por un cambio de `isPresented` ajeno que
+    /// borraría el mensaje del reintento fallido.
+    private var showsSaveError: Binding<Bool> {
+        return Binding(
+            get: { return saveState.message != nil },
+            set: { (_: Bool) in }
+        )
+    }
+
+    private var saveErrorMessage: String {
+        return saveState.message ?? "Vuelve a intentarlo."
+    }
+
+    /// Aviso explícito cuando la lectura de procedencia falla: no se precarga
+    /// la inferencia para no mostrar músculos que el usuario había quitado.
+    private func provenanceUnavailablePanel(message: String) -> some View {
+        TacticalPanel(code: "AVS.00", title: "PROCEDENCIA NO DISPONIBLE", contentPadding: 12.0) {
+            VStack(alignment: .leading, spacing: 8.0) {
+                Text(message)
+                    .font(EndfieldFont.mono(10.0, weight: .semibold))
+                    .foregroundStyle(EndfieldPalette.accentRed)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("No se ha modificado nada. Se muestran los músculos guardados; reintenta la lectura para poder editar.")
+                    .font(EndfieldFont.label(8.0))
+                    .foregroundStyle(EndfieldPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button("REINTENTAR LECTURA") {
+                    retryLoad()
+                }
+                .font(EndfieldFont.label(9.0, weight: .bold))
+                .foregroundStyle(EndfieldPalette.accentYellow)
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     // MARK: - Paneles
@@ -84,7 +153,7 @@ struct ExerciseSettingsView: View {
                     .tracking(1.2)
                     .foregroundStyle(EndfieldPalette.textSecondary)
 
-                TextField("Nombre del ejercicio", text: $exercise.name)
+                TextField("Nombre del ejercicio", text: $draft.name)
                     .tacticalField()
                     .accessibilityLabel("Nombre del ejercicio")
             }
@@ -97,13 +166,15 @@ struct ExerciseSettingsView: View {
                 menuRow(
                     code: "MSC",
                     title: "Grupo muscular objetivo",
-                    currentValue: exercise.muscleGroup.rawValue
+                    currentValue: draft.muscleGroup.rawValue
                 ) {
-                    ForEach(MuscleGroup.allCases) { group in
+                    // El hombro se elige por porción: la identidad general no
+                    // es un objetivo, solo agrupa el músculo completo.
+                    ForEach(MuscleGroup.primarySelectionCases) { group in
                         Button {
-                            exercise.muscleGroup = group
+                            draft.selectMuscleGroup(group)
                         } label: {
-                            if exercise.muscleGroup == group {
+                            if draft.muscleGroup == group {
                                 Label(group.rawValue, systemImage: "checkmark")
                             } else {
                                 Text(group.rawValue)
@@ -115,13 +186,13 @@ struct ExerciseSettingsView: View {
                 menuRow(
                     code: "EQP",
                     title: "Equipamiento",
-                    currentValue: exercise.equipmentType.rawValue
+                    currentValue: draft.equipmentType.rawValue
                 ) {
                     ForEach(EquipmentType.allCases) { equipment in
                         Button {
                             equipmentBinding.wrappedValue = equipment
                         } label: {
-                            if exercise.equipmentType == equipment {
+                            if draft.equipmentType == equipment {
                                 Label(equipment.rawValue, systemImage: "checkmark")
                             } else {
                                 Text(equipment.rawValue)
@@ -133,12 +204,12 @@ struct ExerciseSettingsView: View {
                 tacticalRule
 
                 HStack(spacing: 6.0) {
-                    Text(exercise.targetUnitLabel + " // OBJETIVO")
+                    Text(draft.targetUnitLabel + " // OBJETIVO")
                         .font(EndfieldFont.label(8.0))
                         .tracking(1.2)
                         .foregroundStyle(EndfieldPalette.textSecondary)
 
-                    Text(exercise.targetRepsText)
+                    Text(draft.targetRepsText)
                         .font(EndfieldFont.mono(12.0, weight: .heavy))
                         .monospacedDigit()
                         .foregroundStyle(EndfieldPalette.accentYellow)
@@ -150,25 +221,25 @@ struct ExerciseSettingsView: View {
 
                 TacticalStepperRow(
                     code: "MIN",
-                    title: exercise.trackingMode == .reps ? "Repeticiones mínimas" : "Valor mínimo",
-                    value: $exercise.targetRepsMin,
-                    range: exercise.trackingMode == .reps ? (1...50) : (1...300)
+                    title: draft.trackingMode == .reps ? "Repeticiones mínimas" : "Valor mínimo",
+                    value: $draft.targetRepsMin,
+                    range: draft.targetRepsRange
                 )
-                .onChange(of: exercise.targetRepsMin) { _, newValue in
-                    if newValue > exercise.targetRepsMax {
-                        exercise.targetRepsMax = newValue
+                .onChange(of: draft.targetRepsMin) { _, newValue in
+                    if newValue > draft.targetRepsMax {
+                        draft.targetRepsMax = newValue
                     }
                 }
 
                 TacticalStepperRow(
                     code: "MAX",
-                    title: exercise.trackingMode == .reps ? "Repeticiones máximas" : "Valor máximo",
-                    value: $exercise.targetRepsMax,
-                    range: exercise.trackingMode == .reps ? (1...50) : (1...300)
+                    title: draft.trackingMode == .reps ? "Repeticiones máximas" : "Valor máximo",
+                    value: $draft.targetRepsMax,
+                    range: draft.targetRepsRange
                 )
-                .onChange(of: exercise.targetRepsMax) { _, newValue in
-                    if newValue < exercise.targetRepsMin {
-                        exercise.targetRepsMin = newValue
+                .onChange(of: draft.targetRepsMax) { _, newValue in
+                    if newValue < draft.targetRepsMin {
+                        draft.targetRepsMin = newValue
                     }
                 }
             }
@@ -184,22 +255,22 @@ struct ExerciseSettingsView: View {
                     .foregroundStyle(EndfieldPalette.textSecondary)
 
                 HStack(spacing: 6.0) {
-                    movementButton(title: "COMPLEJO", isSelected: isCompound) {
-                        isCompound = true
+                    movementButton(title: "COMPLEJO", isSelected: draft.isCompound) {
+                        draft.isCompound = true
                     }
 
-                    movementButton(title: "AISLAMIENTO", isSelected: !isCompound) {
-                        isCompound = false
+                    movementButton(title: "AISLAMIENTO", isSelected: !draft.isCompound) {
+                        draft.isCompound = false
                     }
                 }
-                .onChange(of: isCompound) { _, newValue in
-                    applyDefaultTargetRepsIfNeeded(for: newValue)
+                .onChange(of: draft.isCompound) { _, _ in
+                    draft.applyDefaultTargetRepsIfNeeded()
                 }
 
                 tacticalRule
 
                 Button {
-                    requiresStraps.toggle()
+                    draft.requiresStraps.toggle()
                 } label: {
                     HStack(spacing: 8.0) {
                         VStack(alignment: .leading, spacing: 2.0) {
@@ -217,13 +288,13 @@ struct ExerciseSettingsView: View {
 
                         Spacer(minLength: 6.0)
 
-                        Text(requiresStraps ? "ON" : "OFF")
+                        Text(draft.requiresStraps ? "ON" : "OFF")
                             .font(EndfieldFont.label(9.0))
                             .tracking(1.0)
-                            .foregroundStyle(requiresStraps ? EndfieldPalette.bgPrimary : EndfieldPalette.textSecondary)
+                            .foregroundStyle(draft.requiresStraps ? EndfieldPalette.bgPrimary : EndfieldPalette.textSecondary)
                             .padding(.horizontal, 7.0)
                             .padding(.vertical, 4.0)
-                            .background(requiresStraps ? EndfieldPalette.accentYellow : EndfieldPalette.bgElevated)
+                            .background(draft.requiresStraps ? EndfieldPalette.accentYellow : EndfieldPalette.bgElevated)
                             .clipShape(ChamferedRectangle(cut: 3.0))
                             .overlay {
                                 ChamferedRectangle(cut: 3.0)
@@ -241,7 +312,7 @@ struct ExerciseSettingsView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Requiere Straps")
-                .accessibilityValue(requiresStraps ? "Activado" : "Desactivado")
+                .accessibilityValue(draft.requiresStraps ? "Activado" : "Desactivado")
             }
         }
     }
@@ -252,15 +323,17 @@ struct ExerciseSettingsView: View {
                 MuscleSelectionGrid(
                     title: "Principales",
                     code: "PRI",
-                    selection: $primaryMuscles,
-                    tint: EndfieldPalette.accentYellow
+                    selection: $draft.primaryMuscles,
+                    tint: EndfieldPalette.accentYellow,
+                    groups: MuscleGroup.primarySelectionCases
                 )
 
                 MuscleSelectionGrid(
                     title: "Secundarios",
                     code: "SEC",
-                    selection: $secondaryMuscles,
-                    tint: EndfieldPalette.accentCyan
+                    selection: $draft.secondaryMuscles,
+                    tint: EndfieldPalette.accentCyan,
+                    groups: MuscleGroup.secondarySelectionCases
                 )
             }
         }
@@ -272,22 +345,22 @@ struct ExerciseSettingsView: View {
                 BiomechanicalTextEditor(
                     title: "Por qué es un buen ejercicio",
                     code: "A-01",
-                    text: $whyGoodExercise
+                    text: $draft.whyGoodExercise
                 )
                 BiomechanicalTextEditor(
                     title: "Por qué no es un buen ejercicio",
                     code: "A-02",
-                    text: $whyBadExercise
+                    text: $draft.whyBadExercise
                 )
                 BiomechanicalTextEditor(
                     title: "Cuándo se recomienda",
                     code: "A-03",
-                    text: $whenRecommended
+                    text: $draft.whenRecommended
                 )
                 BiomechanicalTextEditor(
                     title: "Cuándo NO se recomienda",
                     code: "A-04",
-                    text: $whenNotRecommended
+                    text: $draft.whenNotRecommended
                 )
             }
         }
@@ -295,7 +368,7 @@ struct ExerciseSettingsView: View {
 
     private var notesPanel: some View {
         TacticalPanel(code: "NOTE.06", title: "NOTAS", contentPadding: 12.0) {
-            TextField("Notas apuntadas del ejercicio", text: $notes, axis: .vertical)
+            TextField("Notas apuntadas del ejercicio", text: $draft.notes, axis: .vertical)
                 .lineLimit(2...6)
                 .tacticalField()
                 .accessibilityLabel("Notas del ejercicio")
@@ -413,13 +486,13 @@ struct ExerciseSettingsView: View {
 
     // MARK: - Bindings
 
+    /// El equipamiento se elige en el borrador; marcar la elección como manual
+    /// ocurre en el mismo sitio y tampoco toca el ejercicio persistido.
     private var equipmentBinding: Binding<EquipmentType> {
         Binding(
-            get: { exercise.equipmentType },
-            set: {
-                exercise.equipmentType = $0
-                // Elección manual: las migraciones del catálogo no la tocan.
-                exercise.hasCustomEquipment = true
+            get: { draft.equipmentType },
+            set: { (equipment: EquipmentType) in
+                draft.selectEquipment(equipment)
             }
         )
     }
@@ -428,64 +501,75 @@ struct ExerciseSettingsView: View {
 
     /// Precarga los valores del análisis automático cuando el ejercicio no
     /// tenía información biomecánica guardada.
+    ///
+    /// La procedencia se lee en lote y con errores explícitos. Si la lectura
+    /// falla no se precarga la inferencia (mostraría músculos que el usuario
+    /// había quitado) y el guardado queda bloqueado hasta reintentar.
+    ///
+    /// La precarga se escribe en el borrador: abrir la ficha nunca modifica el
+    /// ejercicio persistido.
     private func loadResolvedValues() {
         guard !didLoadValues else { return }
+
+        provenance = MuscleProvenanceStore.snapshot(in: modelContext)
+        guard let flags: MuscleClassificationProvenance = provenance.flags(for: exercise.id) else {
+            loadError = "No se pudo leer la personalización muscular de este ejercicio."
+            return
+        }
+        loadError = nil
         didLoadValues = true
 
-        let resolved: ResolvedExerciseInfo = ExerciseKnowledgeService.resolvedInfo(for: exercise)
-
-        isCompound = resolved.isCompound
-        requiresStraps = resolved.requiresStraps
-        initialRequiresStraps = resolved.requiresStraps
-        primaryMuscles = resolved.primaryMuscles
-        secondaryMuscles = resolved.secondaryMuscles
-        whyGoodExercise = resolved.whyGoodExercise
-        whyBadExercise = resolved.whyBadExercise
-        whenRecommended = resolved.whenRecommended
-        whenNotRecommended = resolved.whenNotRecommended
-        notes = exercise.notes
+        let resolved: ResolvedExerciseInfo = ExerciseKnowledgeService.resolvedInfo(
+            for: exercise,
+            provenance: flags
+        )
+        draft.applyResolvedValues(resolved)
     }
 
-    /// Si el rango actual es uno de los valores por defecto, al cambiar entre
-    /// Complejo y Aislamiento se aplica el objetivo global 6-8 / 8-10.
-    private func applyDefaultTargetRepsIfNeeded(for isCompound: Bool) {
-        guard exercise.trackingMode == .reps, exercise.hasDefaultTargetReps else { return }
-        let range: (min: Int, max: Int) = Exercise.defaultTargetReps(for: isCompound)
-        exercise.targetRepsMin = range.min
-        exercise.targetRepsMax = range.max
+    /// Reintenta la precarga después de un fallo de lectura de procedencia.
+    private func retryLoad() {
+        didLoadValues = false
+        loadResolvedValues()
     }
 
+    /// Guarda la ficha.
+    ///
+    /// - El borrador es la única fuente de lo editado: el objeto `Exercise` de
+    ///   la vista no se modifica ni antes ni después del guardado.
+    /// - El guardado real ocurre en un contexto propio
+    ///   (`ExerciseSettingsSaveService`). El contexto compartido de SwiftUI no
+    ///   se guarda ni se descarta aquí, así que un error no puede destruir
+    ///   cambios pendientes de otras pantallas.
+    /// - La ficha solo se cierra cuando el guardado se ha confirmado. Al
+    ///   cerrarse, la lista se refresca desde el store con su `@Query`; no se
+    ///   copia a mano ningún valor al objeto compartido.
     private func saveChanges() {
-        let selectedGroup: MuscleGroup = exercise.muscleGroup
-        var resolvedPrimary: [MuscleGroup] = primaryMuscles
+        guard saveState.begin() else { return }
 
-        if let first: MuscleGroup = resolvedPrimary.first {
-            if first != selectedGroup {
-                resolvedPrimary.removeAll { (muscle: MuscleGroup) -> Bool in
-                    return muscle == selectedGroup
-                }
-                resolvedPrimary.insert(selectedGroup, at: 0)
-            }
-        } else {
-            resolvedPrimary = [selectedGroup]
+        guard didLoadValues, loadError == nil else {
+            saveState.fail("No se pudo leer la personalización muscular. Reintenta la lectura antes de guardar.")
+            return
+        }
+        if let validationError: String = draft.validationError {
+            saveState.fail(validationError)
+            return
         }
 
-        exercise.isCompound = isCompound
-        if requiresStraps != initialRequiresStraps {
-            exercise.hasCustomRequiresStraps = true
+        let snapshot: ExerciseSettingsSnapshot = draft.makeSnapshot()
+        do {
+            _ = try ExerciseSettingsSaveService.save(
+                snapshot,
+                for: draft.exerciseID,
+                container: modelContext.container
+            )
+            saveState.succeed()
+            dismiss()
+        } catch {
+            let message: String = (error as? ExerciseSettingsSaveError)?.description
+                ?? "No se pudieron guardar los cambios. Vuelve a intentarlo."
+            print("[Ajustes] No se pudo guardar «\(snapshot.name)»: \(error)")
+            saveState.fail(message)
         }
-        exercise.requiresStraps = requiresStraps
-        // El setter sincroniza el grupo muscular objetivo con el primero.
-        exercise.primaryMuscles = resolvedPrimary
-        exercise.secondaryMuscles = secondaryMuscles.filter { (muscle: MuscleGroup) -> Bool in
-            return !resolvedPrimary.contains(muscle)
-        }
-        exercise.whyGoodExercise = whyGoodExercise
-        exercise.whyBadExercise = whyBadExercise
-        exercise.whenRecommended = whenRecommended
-        exercise.whenNotRecommended = whenNotRecommended
-        exercise.notes = notes
-        PersistenceService.save(modelContext, operation: "guardar los ajustes del ejercicio")
     }
 }
 
@@ -497,6 +581,9 @@ struct MuscleSelectionGrid: View {
     let code: String
     @Binding var selection: [MuscleGroup]
     let tint: Color
+    /// Valores que se pueden marcar. Las porciones del deltoides se eligen como
+    /// principal; el hombro general, como secundario.
+    var groups: [MuscleGroup] = MuscleGroup.allCases
 
     private let columns: [GridItem] = [
         GridItem(.adaptive(minimum: 104.0), spacing: 6.0)
@@ -526,7 +613,7 @@ struct MuscleSelectionGrid: View {
             }
 
             LazyVGrid(columns: columns, alignment: .leading, spacing: 6.0) {
-                ForEach(MuscleGroup.allCases) { (group: MuscleGroup) in
+                ForEach(groups) { (group: MuscleGroup) in
                     muscleChip(for: group)
                 }
             }

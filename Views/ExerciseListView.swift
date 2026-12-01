@@ -382,7 +382,9 @@ public struct AddExerciseView: View {
             fieldLabel("GRUPO MUSCULAR")
 
             Picker(selection: $muscleGroup) {
-                ForEach(MuscleGroup.allCases) { group in
+                // El hombro se elige por porción: la identidad general agrupa
+                // el músculo completo y no es un objetivo de entrenamiento.
+                ForEach(MuscleGroup.primarySelectionCases) { group in
                     Text(group.rawValue).tag(group)
                 }
             } label: {
