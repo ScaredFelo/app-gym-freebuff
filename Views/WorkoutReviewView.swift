@@ -79,6 +79,15 @@ public struct WorkoutReviewView: View {
                             WorkoutReviewQualitySectionView(metrics: metrics)
                         }
                     }
+
+                    // Revisión de una sesión del calendario: el detalle de lo
+                    // que se hizo, con cada ejercicio y cada serie tal y como
+                    // quedaron registrados. El informe que aparece al terminar
+                    // el entrenamiento no lo añade: esa pantalla ya es el
+                    // cierre de la sesión en curso.
+                    if !isPostWorkout {
+                        WorkoutSessionHistoryView(session: session)
+                    }
                 }
                 .padding(.horizontal, 16.0)
                 .padding(.top, 8.0)

@@ -17,6 +17,15 @@ public struct AnalyticsView: View {
     /// sesiones del día o, si solo hay una, sus estadísticas directamente.
     @State private var daySelection: WorkoutDaySelection?
 
+    /// Final de la ventana móvil de siete días. La comparten la gráfica de
+    /// volumen y el mapa corporal, y se refresca sola para que una serie deje
+    /// de contar en cuanto cumple sus siete días, sin reiniciar la app.
+    @State private var referenceDate: Date = Date()
+
+    /// Marcas de procedencia musculares de toda la pantalla: una única lectura
+    /// en lote que alimenta la gráfica y el mapa.
+    @State private var provenance: MuscleProvenanceSnapshot = .loading
+
     public var body: some View {
         NavigationStack {
             ZStack {
@@ -29,6 +38,9 @@ public struct AnalyticsView: View {
 
                         // Monthly Workout Calendar
                         monthlyCalendarSection
+
+                        // Muscle map of the last seven days (primary work only)
+                        muscleMapSection
 
                         // Personal Records (PRs) - desplegable
                         EndfieldDisclosure(
@@ -54,6 +66,11 @@ public struct AnalyticsView: View {
             }
             .navigationTitle("PROGRESO")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                // Una sola consulta de procedencia para gráfica y mapa.
+                provenance = MuscleProvenanceStore.snapshot(in: modelContext)
+                await refreshActivityClock()
+            }
             .alert(
                 "No se pudo guardar",
                 isPresented: Binding(
@@ -103,7 +120,43 @@ public struct AnalyticsView: View {
     /// últimos 7 días, dentro del panel táctico de telemetría.
     private var weeklyVolumeChartSection: some View {
         TacticalPanel(code: "TEL.07", title: "Volumen de series", contentPadding: 12.0) {
-            WeeklyMuscleVolumeBarChart(sessions: sessions)
+            WeeklyMuscleVolumeBarChart(
+                sessions: sessions,
+                referenceDate: referenceDate,
+                provenance: provenance
+            )
+        }
+    }
+
+    // MARK: - Mapa de músculos trabajados
+
+    /// Mapa anatómico frontal y posterior de los músculos principales de los
+    /// últimos siete días. Comparte la fecha de referencia y la procedencia con
+    /// la gráfica de volumen.
+    private var muscleMapSection: some View {
+        TacticalPanel(code: "MAP.01", title: "Músculos trabajados", contentPadding: 12.0) {
+            ProgressMuscleMapSection(
+                sessions: sessions,
+                provenance: provenance,
+                referenceDate: referenceDate
+            )
+        }
+    }
+
+    // MARK: - Reloj de la ventana móvil
+
+    /// Refresca la referencia temporal una vez por minuto. La ventana se mide
+    /// en segundos absolutos, así que basta con volver a leer la hora para que
+    /// las series caducadas dejen de sumar y de iluminar músculos.
+    private func refreshActivityClock() async {
+        while !Task.isCancelled {
+            referenceDate = Date()
+
+            do {
+                try await Task.sleep(nanoseconds: 60 * 1_000_000_000)
+            } catch {
+                return
+            }
         }
     }
 

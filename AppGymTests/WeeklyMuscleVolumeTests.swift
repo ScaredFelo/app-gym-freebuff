@@ -857,4 +857,349 @@ final class ShoulderMuscleVolumeTests: XCTestCase {
         // El cardio no contamina la escala de series.
         XCTAssertEqual(summary.maxTotalSets, 2)
     }
+
+    // MARK: Respaldo de duración del cardio
+
+    /// Sesión de cardio sin series individuales: solo tiene cronómetro.
+    private func cardioSession(
+        endedAt endDate: Date,
+        duration: TimeInterval,
+        logs: [PlannedSet] = []
+    ) -> WorkoutSession {
+        let created: WorkoutSession = WorkoutSession(
+            startDate: endDate.addingTimeInterval(-duration),
+            endDate: endDate,
+            routineName: CardioType.sessionPrefix + "CINTA"
+        )
+        context.insert(created)
+
+        var registered: [WorkoutSetLog] = []
+        for (index, planned) in logs.enumerated() {
+            let log: WorkoutSetLog = WorkoutSetLog(
+                date: endDate,
+                weight: 0.0,
+                reps: planned.reps,
+                isCompleted: planned.completed,
+                setNumber: index + 1,
+                exercise: planned.exercise,
+                session: created
+            )
+            context.insert(log)
+            registered.append(log)
+        }
+        created.setsCompleted = registered
+        return created
+    }
+
+    func testFinishedCardioWithoutLogsUsesDurationFallback() {
+        let cardio: WorkoutSession = cardioSession(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            duration: 1800.0
+        )
+
+        XCTAssertTrue(cardio.isCardioSession)
+        XCTAssertTrue(cardio.setsCompleted.isEmpty)
+        XCTAssertEqual(week(from: [cardio]).cardioMinutes, 30)
+    }
+
+    func testCompletedLogsDisableDurationFallback() {
+        let bike: Exercise = exercise("Bici estática", primary: [.cardio], secondary: [], trackingMode: .minutes)
+        let cardio: WorkoutSession = cardioSession(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            duration: 1800.0,
+            logs: [PlannedSet(bike, reps: 20), PlannedSet(bike, reps: 5)]
+        )
+
+        // Solo cuentan los minutos registrados (25), no los 30 del cronómetro.
+        XCTAssertEqual(week(from: [cardio]).cardioMinutes, 25)
+    }
+
+    func testUncompletedLogsAlsoDisableDurationFallback() {
+        let bike: Exercise = exercise("Bici estática", primary: [.cardio], secondary: [], trackingMode: .minutes)
+        let cardio: WorkoutSession = cardioSession(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            duration: 1800.0,
+            logs: [PlannedSet(bike, reps: 20, completed: false)]
+        )
+
+        // Hay registros individuales: la duración completa no se contabiliza y
+        // una serie incompleta nunca aporta minutos.
+        XCTAssertFalse(cardio.setsCompleted.isEmpty)
+        XCTAssertEqual(week(from: [cardio]).cardioMinutes, 0)
+    }
+
+    func testMixedSessionCountsOnlyCompletedSetsWithoutDuration() {
+        let bike: Exercise = exercise("Bici estática", primary: [.cardio], secondary: [], trackingMode: .minutes)
+        let cardio: WorkoutSession = cardioSession(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            duration: 1800.0,
+            logs: [
+                PlannedSet(bike, reps: 15, completed: true),
+                PlannedSet(bike, reps: 25, completed: false)
+            ]
+        )
+
+        XCTAssertEqual(week(from: [cardio]).cardioMinutes, 15)
+    }
+
+    func testCardioWithoutDurationDataReportsNoInventedMinutes() {
+        let cardio: WorkoutSession = cardioSession(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            duration: 0.0
+        )
+
+        XCTAssertEqual(week(from: [cardio]).cardioMinutes, 0)
+        XCTAssertEqual(week(from: [cardio]), WeeklyMuscleVolumeSummary())
+    }
+
+    func testDurationAndVolumeAreNeverCountedTwice() {
+        let bench: Exercise = exercise("Press banca", primary: [.chest], secondary: [.triceps])
+        let cardio: WorkoutSession = cardioSession(
+            endedAt: referenceDate.addingTimeInterval(-3600.0),
+            duration: 1800.0,
+            logs: [PlannedSet(bench)]
+        )
+
+        let summary: WeeklyMuscleVolumeSummary = week(from: [cardio])
+
+        // La sesión tiene un registro individual: suma su serie y no su
+        // duración como cardio.
+        XCTAssertEqual(summary.cardioMinutes, 0)
+        XCTAssertEqual(summary.volume(for: .chest).primarySets, 1)
+        XCTAssertEqual(summary.volume(for: .triceps).secondarySets, 1)
+    }
+}
+
+// MARK: - Ventana móvil de siete días
+
+/// Verifica la regla temporal de PROGRESS 02: cada serie cuenta exactamente
+/// siete días desde su propia fecha de realización y deja de contar en el
+/// instante de caducidad, sin depender de la semana del calendario ni del reloj
+/// del sistema.
+final class ProgressActivityWindowTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private var context: ModelContext!
+
+    private let referenceDate: Date = Date(timeIntervalSince1970: 1_700_000_000)
+    private let sevenDays: TimeInterval = 7.0 * 86400.0
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let schema: Schema = Schema(versionedSchema: AppSchemaV7.self)
+        let configuration: ModelConfiguration = ModelConfiguration(isStoredInMemoryOnly: true)
+        container = try ModelContainer(for: schema, configurations: [configuration])
+        context = ModelContext(container)
+    }
+
+    override func tearDownWithError() throws {
+        context = nil
+        container = nil
+        try super.tearDownWithError()
+    }
+
+    // MARK: Utilidades
+
+    /// Sesión cerrada con una serie completada por cada fecha indicada. El
+    /// pectoral es principal y el tríceps secundario, así que también se
+    /// comprueba que la caducidad afecta a las dos categorías.
+    private func summary(
+        logDates: [Date],
+        endedAt endDate: Date? = nil,
+        reference: Date? = nil
+    ) -> WeeklyMuscleVolumeSummary {
+        let exercise: Exercise = Exercise(name: "Press banca", muscleGroup: .chest)
+        exercise.primaryMuscles = [.chest]
+        exercise.secondaryMuscles = [.triceps]
+        context.insert(exercise)
+
+        let session: WorkoutSession = WorkoutSession(
+            startDate: referenceDate.addingTimeInterval(-3.0 * 3600.0),
+            endDate: endDate ?? referenceDate,
+            routineName: "TEST"
+        )
+        context.insert(session)
+
+        var logs: [WorkoutSetLog] = []
+        for (index, date) in logDates.enumerated() {
+            let log: WorkoutSetLog = WorkoutSetLog(
+                date: date,
+                weight: 60.0,
+                reps: 8,
+                isCompleted: true,
+                setNumber: index + 1,
+                exercise: exercise,
+                session: session
+            )
+            context.insert(log)
+            logs.append(log)
+        }
+        session.setsCompleted = logs
+
+        return WeeklyMuscleVolumeService.summary(
+            sessions: [session],
+            provenance: [:],
+            referenceDate: reference ?? referenceDate
+        )
+    }
+
+    // MARK: Límites de la ventana
+
+    func testRecordOneSecondInsideTheWindowStillCounts() {
+        let inside: Date = referenceDate.addingTimeInterval(-sevenDays + 1.0)
+        let week: WeeklyMuscleVolumeSummary = summary(logDates: [inside])
+
+        XCTAssertTrue(ProgressActivityWindow(referenceDate: referenceDate).contains(inside))
+        XCTAssertEqual(week.volume(for: .chest).primarySets, 1)
+        XCTAssertEqual(week.volume(for: .triceps).secondarySets, 1)
+    }
+
+    func testRecordExactlySevenDaysOldIsExcluded() {
+        let boundary: Date = referenceDate.addingTimeInterval(-sevenDays)
+        let week: WeeklyMuscleVolumeSummary = summary(logDates: [boundary])
+
+        XCTAssertFalse(ProgressActivityWindow(referenceDate: referenceDate).contains(boundary))
+        XCTAssertEqual(week.volume(for: .chest), MuscleSetVolume.zero)
+        XCTAssertEqual(week.volume(for: .triceps), MuscleSetVolume.zero)
+        XCTAssertEqual(week, WeeklyMuscleVolumeSummary())
+    }
+
+    func testRecordOlderThanSevenDaysIsExcluded() {
+        let old: Date = referenceDate.addingTimeInterval(-8.0 * 86400.0)
+        let week: WeeklyMuscleVolumeSummary = summary(logDates: [old])
+
+        XCTAssertEqual(week.volume(for: .chest), MuscleSetVolume.zero)
+    }
+
+    func testRecentRecordCounts() {
+        let recent: Date = referenceDate.addingTimeInterval(-60.0)
+        let week: WeeklyMuscleVolumeSummary = summary(logDates: [recent])
+
+        XCTAssertEqual(week.volume(for: .chest).primarySets, 1)
+        XCTAssertEqual(week.maxTotalSets, 1)
+    }
+
+    func testFutureRecordIsExcluded() {
+        let future: Date = referenceDate.addingTimeInterval(3600.0)
+        let week: WeeklyMuscleVolumeSummary = summary(
+            logDates: [future],
+            endedAt: referenceDate.addingTimeInterval(4000.0)
+        )
+
+        XCTAssertFalse(ProgressActivityWindow(referenceDate: referenceDate).contains(future))
+        XCTAssertEqual(week, WeeklyMuscleVolumeSummary())
+    }
+
+    func testRecordsExpireIndividually() {
+        let week: WeeklyMuscleVolumeSummary = summary(
+            logDates: [
+                referenceDate.addingTimeInterval(-2.0 * 86400.0),
+                referenceDate.addingTimeInterval(-6.0 * 86400.0),
+                referenceDate.addingTimeInterval(-8.0 * 86400.0)
+            ]
+        )
+
+        // Dos de las tres series siguen dentro de su propio periodo.
+        XCTAssertEqual(week.volume(for: .chest).primarySets, 2)
+        XCTAssertEqual(week.volume(for: .triceps).secondarySets, 2)
+    }
+
+    func testWindowDoesNotDependOnTheCalendarWeekStart() {
+        let calendar: Calendar = WorkoutDayCalendar.calendar
+        let reference: Date = try! XCTUnwrap(calendar.date(from: DateComponents(year: 2023, month: 11, day: 20, hour: 9)))
+        let sunday: Date = try! XCTUnwrap(calendar.date(from: DateComponents(year: 2023, month: 11, day: 19, hour: 23)))
+        let monday: Date = try! XCTUnwrap(calendar.date(from: DateComponents(year: 2023, month: 11, day: 13, hour: 10)))
+
+        // La semana del calendario arranca el lunes 20: los dos registros son
+        // de la semana anterior y, aun así, siguen dentro de la ventana móvil.
+        let weekStart: Date = try! XCTUnwrap(calendar.dateInterval(of: .weekOfYear, for: reference)?.start)
+        XCTAssertEqual(weekStart, calendar.startOfDay(for: reference))
+        XCTAssertLessThan(sunday, weekStart)
+        XCTAssertLessThan(monday, weekStart)
+
+        let window: ProgressActivityWindow = ProgressActivityWindow(referenceDate: reference)
+        XCTAssertTrue(window.contains(sunday))
+        XCTAssertTrue(window.contains(monday))
+
+        let week: WeeklyMuscleVolumeSummary = summary(
+            logDates: [monday, sunday],
+            endedAt: reference,
+            reference: reference
+        )
+        XCTAssertEqual(week.volume(for: .chest).primarySets, 2)
+    }
+
+    func testMondayRecordStopsCountingTheFollowingMonday() {
+        let calendar: Calendar = WorkoutDayCalendar.calendar
+        let monday: Date = try! XCTUnwrap(calendar.date(from: DateComponents(year: 2023, month: 11, day: 13, hour: 10)))
+        let nextMonday: Date = monday.addingTimeInterval(sevenDays)
+
+        XCTAssertEqual(calendar.component(.weekday, from: monday), calendar.component(.weekday, from: nextMonday))
+        XCTAssertFalse(ProgressActivityWindow(referenceDate: nextMonday).contains(monday))
+        XCTAssertTrue(ProgressActivityWindow(referenceDate: nextMonday.addingTimeInterval(-1.0)).contains(monday))
+
+        // En el instante exacto de caducidad la serie ya no suma en ninguna de
+        // las dos categorías.
+        XCTAssertEqual(
+            summary(logDates: [monday], endedAt: nextMonday, reference: nextMonday),
+            WeeklyMuscleVolumeSummary()
+        )
+
+        let stillCounted: WeeklyMuscleVolumeSummary = summary(
+            logDates: [monday],
+            endedAt: nextMonday,
+            reference: nextMonday.addingTimeInterval(-1.0)
+        )
+        XCTAssertEqual(stillCounted.volume(for: .chest).primarySets, 1)
+        XCTAssertEqual(stillCounted.volume(for: .triceps).secondarySets, 1)
+    }
+
+    func testTimeZoneShiftDoesNotChangeWindowMembership() {
+        let record: Date = referenceDate.addingTimeInterval(-3.0 * 86400.0)
+        let window: ProgressActivityWindow = ProgressActivityWindow(referenceDate: referenceDate)
+
+        var madrid: Calendar = Calendar(identifier: .gregorian)
+        madrid.timeZone = TimeZone(identifier: "Europe/Madrid") ?? TimeZone.current
+        var tokyo: Calendar = Calendar(identifier: .gregorian)
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo") ?? TimeZone.current
+
+        // El mismo instante pertenece a días locales distintos en cada zona.
+        XCTAssertNotEqual(madrid.startOfDay(for: record), tokyo.startOfDay(for: record))
+
+        // La ventana se mide en segundos absolutos: ninguna de las dos lecturas
+        // cambia la pertenencia del registro.
+        XCTAssertEqual(
+            window.contains(madrid.startOfDay(for: record)),
+            window.contains(tokyo.startOfDay(for: record))
+        )
+        XCTAssertTrue(window.contains(record))
+        XCTAssertTrue(madrid.startOfDay(for: record) > window.start)
+        XCTAssertTrue(tokyo.startOfDay(for: record) > window.start)
+    }
+
+    func testInjectedReferenceDateDrivesTheCalculation() {
+        let oldReference: Date = referenceDate.addingTimeInterval(-30.0 * 86400.0)
+        let oldRecord: Date = oldReference.addingTimeInterval(-3600.0)
+
+        // Con la referencia actual, el registro de hace un mes ha caducado.
+        XCTAssertEqual(summary(logDates: [oldRecord]).volume(for: .chest), MuscleSetVolume.zero)
+
+        // Al inyectar su propia fecha de referencia vuelve a contar: el
+        // servicio no lee el reloj del sistema.
+        let injected: WeeklyMuscleVolumeSummary = summary(
+            logDates: [oldRecord],
+            endedAt: oldReference,
+            reference: oldReference
+        )
+        XCTAssertEqual(injected.volume(for: .chest).primarySets, 1)
+
+        // La misma referencia produce siempre el mismo resultado.
+        let repeated: WeeklyMuscleVolumeSummary = summary(
+            logDates: [oldRecord],
+            endedAt: oldReference,
+            reference: oldReference
+        )
+        XCTAssertEqual(injected.volume(for: .chest), repeated.volume(for: .chest))
+        XCTAssertEqual(injected.maxTotalSets, repeated.maxTotalSets)
+    }
 }

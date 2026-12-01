@@ -105,8 +105,8 @@ struct WeeklyMuscleVolumeSummary: Equatable {
 /// modifica SwiftData: recibe las sesiones ya cargadas por la vista.
 enum WeeklyMuscleVolumeService {
 
-    /// Ventana móvil de la gráfica: los últimos 7 días, igual que antes.
-    static let window: TimeInterval = 7.0 * 86400.0
+    /// Ventana móvil de la gráfica: la misma de siete días que el mapa corporal.
+    static let window: TimeInterval = ProgressActivityWindow.length
 
     /// - Parameters:
     ///   - sessions: sesiones ya cargadas por la vista.
@@ -116,30 +116,44 @@ enum WeeklyMuscleVolumeService {
     ///     correcta una lista vacía cuando el cálculo se hace sobre datos sin
     ///     filas de procedencia (ejercicios nuevos no persistidos o fixtures de
     ///     prueba), y debe pasarse explícitamente.
-    ///   - referenceDate: final de la ventana móvil de 7 días.
+    ///   - referenceDate: final de la ventana móvil de 7 días. Se inyecta
+    ///     siempre: el servicio nunca lee el reloj del sistema.
     static func summary(
         sessions: [WorkoutSession],
         provenance: [UUID: MuscleClassificationProvenance],
         referenceDate: Date = Date()
     ) -> WeeklyMuscleVolumeSummary {
-        let windowStart: Date = referenceDate.addingTimeInterval(-window)
+        // Ventana única del apartado: cada serie caduca siete días después de
+        // su propia fecha, no al cambiar la semana del calendario.
+        let activityWindow: ProgressActivityWindow = ProgressActivityWindow(referenceDate: referenceDate)
         var summary: WeeklyMuscleVolumeSummary = WeeklyMuscleVolumeSummary()
         // El perfil biomecánico de un ejercicio no cambia dentro del recorrido:
         // se resuelve una vez por ejercicio en lugar de una vez por serie.
         var resolvedCache: [UUID: ResolvedExerciseInfo] = [:]
 
         for session in sessions {
-            guard let endDate: Date = session.endDate else { continue }
-            guard endDate >= windowStart && endDate <= referenceDate else { continue }
+            // Solo las sesiones cerradas forman historial.
+            guard session.isFinishedWorkout, let endDate: Date = session.endDate else { continue }
+            // El cierre de la sesión se usa únicamente para el cardio que no
+            // tiene series: el resto caduca serie a serie.
+            let isSessionInWindow: Bool = activityWindow.contains(endDate)
 
             // Minutos de cardio de los bloques cronometrados de la sesión.
             var loggedCardioMinutes: Int = 0
-            // Series de fuerza completadas: una sesión con carga no puede
-            // aportar su duración completa como minutos de cardio.
-            var completedStrengthSets: Int = 0
+            // Existencia de registros individuales, independientemente de su
+            // estado: una sesión con logs nunca aporta su duración completa
+            // como cardio, aunque ninguno esté completado. Así no se
+            // contabiliza dos veces una actividad que ya tiene registros.
+            let hasAnySessionLogs: Bool = !session.setsCompleted.isEmpty
+            // Cada registro cuenta una sola vez, venga por la relación que venga.
+            var countedLogIDs: Set<UUID> = Set<UUID>()
 
             for log in session.setsCompleted {
                 guard log.isCompleted else { continue }
+                guard countedLogIDs.insert(log.id).inserted else { continue }
+                // Caducidad individual: la serie cuenta siete días exactos
+                // desde su propia fecha de realización.
+                guard activityWindow.contains(log.date) else { continue }
                 guard let exercise: Exercise = log.exercise else { continue }
 
                 let info: ResolvedExerciseInfo
@@ -160,8 +174,6 @@ enum WeeklyMuscleVolumeService {
                     loggedCardioMinutes += max(0, log.reps)
                     continue
                 }
-
-                completedStrengthSets += 1
 
                 // Una serie suma una unidad por músculo y categoría. El rol
                 // principal manda: un músculo que aparezca en las dos listas
@@ -192,7 +204,7 @@ enum WeeklyMuscleVolumeService {
             // la duración del cronómetro.
             if loggedCardioMinutes > 0 {
                 summary.cardioMinutes += loggedCardioMinutes
-            } else if completedStrengthSets == 0 && session.isCardioSession {
+            } else if !hasAnySessionLogs && session.isCardioSession && isSessionInWindow {
                 let duration: TimeInterval = max(0.0, endDate.timeIntervalSince(session.startDate))
                 summary.cardioMinutes += max(0, Int((duration / 60.0).rounded()))
             }

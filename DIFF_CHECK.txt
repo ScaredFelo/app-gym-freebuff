@@ -1,0 +1,87 @@
+PROGRESS 02.2 — DIFF CHECK
+==========================
+
+Repositorio : C:/Users/User/Documents/Jordi_Ferrés/copia_de_seguretat.16112026/App.gym
+Rama        : main
+HEAD        : 0ee1e3ca52282a86858c2545ba73ee9a835cc259
+Base parche : HEAD 0ee1e3ca (incluye PROGRESS 02, 02.1 y 02.2 sin commit)
+Entorno     : Windows / Git Bash — sin macOS, Xcode, Swift ni xcodebuild
+Fecha       : 2026-12-01
+
+[1] ARCHIVOS DEL PARCHE
+    modificados ............ 9
+      .github/workflows/build.yml
+      AGENTS.md
+      AppGymTests/WeeklyMuscleVolumeTests.swift
+      Services/WeeklyMuscleVolumeService.swift
+      Services/WorkoutHistoryDetailBuilder.swift
+      Services/WorkoutMetricsCalculator.swift
+      Views/AnalyticsView.swift
+      Views/Components/WeeklyMuscleVolumeBarChart.swift
+      Views/WorkoutReviewView.swift
+    nuevos ................. 7
+      AppGymTests/ProgressHistoryFallbackTests.swift
+      AppGymTests/ProgressIdentityIntegrityTests.swift
+      AppGymTests/ProgressMuscleMapTests.swift
+      AppGymTests/ProgressWorkoutHistoryTests.swift
+      Services/ProgressActivityWindow.swift
+      Views/Components/ProgressMuscleMapSection.swift
+      Views/Components/WorkoutSessionHistoryView.swift
+    eliminados ............. 0
+    total .................. 16
+
+[2] BLOQUES DEL PARCHE
+    cabeceras "diff --git" .. 16
+    bloques "@@" ............ 26
+    archivos duplicados .... 0
+
+[3] GIT APPLY --STAT
+    16 files changed, 4028 insertions(+), 27 deletions(-)
+
+[4] GIT APPLY --CHECK --REVERSE
+    exit 0
+
+[5] GIT DIFF --CHECK
+    exit 0 (sin conflictos ni espacios en blanco erróneos)
+
+[6] ARTEFACTOS DENTRO DEL PARCHE
+    INFORME / GIT_STATUS / DIFF_CHECK / FULL_DIFF / ZIP .... 0 ocurrencias
+
+[7] UUID PROTEGIDOS
+    ocurrencias de "6F0E1A10-" en el parche .... 0
+    PUSH / PULL / LEGS / UPPER / LOWER ......... sin cambios
+
+[8] ESQUEMA SWIFTDATA
+    referencias de esquema en el parche ....... solo AppSchemaV7
+    modelos / migraciones modificados .......... 0
+    cambios de esquema ......................... 0
+
+[9] PRUEBAS
+    métodos "func test" en AppGymTests ........ 716
+    EXPECTED_TESTS en build.yml ............... 716 (líneas 4072 y 4180)
+    pruebas nuevas de 02.2 ..................... 10 (ProgressIdentityIntegrityTests.swift)
+    pruebas eliminadas o debilitadas ........... 0
+    XCTSkip añadidos ........................... 0
+
+[10] IDENTIDADES
+    "ejercicio-sin-identificador" en *.swift .. 0 ocurrencias
+    "isRepresented" en Services/Views ......... 0 ocurrencias (sustituido por temporalMatch)
+    deduplicación serializada ................. global al grupo (serializedEntryIndexByID)
+    conflictos con contenido distinto ......... WorkoutHistorySetConflict (visible, sin pérdida)
+
+[11] INTEGRIDAD DEL PAQUETE
+    archivo ............ AppGym_PROGRESS_02.2.zip
+    entradas esperadas . 20 (16 código + 4 artefactos)
+    entradas presentes . 20
+    faltan ............. 0
+    sobran ............. 0
+    DIFF_CHECK interno . idéntico byte a byte al archivo local
+
+[12] VERIFICACIÓN NO REALIZADA
+    compilación Swift/Xcode ................... NO ejecutada (sin toolchain)
+    XCTest (716 pruebas) ...................... NO ejecutadas (sin macOS)
+    GitHub Actions ............................ NO ejecutado
+    validación visual del historial ........... NO realizada (sin simulador)
+    base de datos real con historial .......... NO consultada
+
+RESULTADO FINAL: PASS

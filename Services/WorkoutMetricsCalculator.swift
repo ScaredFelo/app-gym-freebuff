@@ -427,6 +427,10 @@ enum WorkoutMetricsCalculator {
         return buildExerciseRecords(for: session)
     }
 
+    /// Identidad con la que se agrupan las series al serializar los registros
+    /// de la sesión. Nunca se usa una clave compartida para los ejercicios sin
+    /// identidad: cada serie sin referencias conserva su propio bloque para no
+    /// mezclar ejercicios distintos en un mismo `WorkoutExerciseRecord`.
     private static func groupingKey(for log: WorkoutSetLog) -> String {
         if let routineExerciseID: UUID = log.routineExerciseID {
             return routineExerciseID.uuidString
@@ -434,7 +438,7 @@ enum WorkoutMetricsCalculator {
         if let exerciseID: UUID = log.exercise?.id {
             return exerciseID.uuidString
         }
-        return log.exercise?.name ?? "ejercicio-sin-identificador"
+        return log.id.uuidString
     }
 
     // MARK: Volumen y duración

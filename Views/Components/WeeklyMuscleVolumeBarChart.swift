@@ -13,17 +13,20 @@ import SwiftData
 /// Mantiene la estética táctica: barras finas, esquinas biseladas y contador
 /// monospaciado.
 struct WeeklyMuscleVolumeBarChart: View {
-    @Environment(\.modelContext) private var modelContext
 
+    /// Sesiones ya cargadas por la vista de Progreso.
     let sessions: [WorkoutSession]
+    /// Final de la ventana móvil de siete días. Es la misma referencia que usa
+    /// el mapa corporal, así que las dos representaciones no pueden discrepar.
+    let referenceDate: Date
     /// Marcas de procedencia persistidas. La gráfica tiene que respetar la
     /// clasificación efectiva: un secundario que el usuario eliminó a mano no
     /// puede seguir sumando volumen.
     ///
-    /// `@Query` no expone el error de su lectura, así que las marcas se cargan
-    /// con `ModelContext.fetch` (que lanza) y su estado se guarda aquí: un
-    /// fallo no puede leerse como «sin personalización».
-    @State private var provenance: MuscleProvenanceSnapshot = .loading
+    /// `@Query` no expone el error de su lectura, así que la pantalla las carga
+    /// con `ModelContext.fetch` (que lanza) en una sola consulta y las pasa a
+    /// este componente: un fallo no puede leerse como «sin personalización».
+    let provenance: MuscleProvenanceSnapshot
 
     private static let labelWidth: CGFloat = 118.0
     private static let barHeight: CGFloat = 22.0
@@ -65,9 +68,6 @@ struct WeeklyMuscleVolumeBarChart: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .task {
-            provenance = MuscleProvenanceStore.snapshot(in: modelContext)
-        }
     }
 
     // MARK: Cálculo
@@ -84,7 +84,8 @@ struct WeeklyMuscleVolumeBarChart: View {
         }
         let summary: WeeklyMuscleVolumeSummary = WeeklyMuscleVolumeService.summary(
             sessions: sessions,
-            provenance: provenanceMap
+            provenance: provenanceMap,
+            referenceDate: referenceDate
         )
         // Las series comparten una única escala; el cardio mantiene la suya en
         // minutos y no se mezcla con los contadores musculares.
