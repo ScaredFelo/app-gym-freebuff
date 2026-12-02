@@ -161,6 +161,39 @@ enum AppSchemaV8: VersionedSchema {
     }
 }
 
+/// Versión 9: añade las entidades de Evolución Física.
+///
+/// Se guardan en **dos entidades nuevas** y no como propiedades de modelos
+/// existentes: las versiones de esquema de este proyecto comparten las clases
+/// vivas, así que añadir un campo a `Exercise`, `Routine` o `WorkoutSession`
+/// cambiaría a la vez el checksum de `AppSchemaV1`…`V8` y el contenedor no
+/// podría distinguir la versión nueva de las anteriores.
+///
+/// - `PhysicalProgressEntry`: un registro como máximo por día natural. Las
+///   medidas corporales y la nota viven en esta fila (todas las medidas son
+///   opcionales); el día se identifica con una clave `AAAAMMDD` estable frente
+///   a cambios de zona horaria.
+/// - `PhysicalProgressPhoto`: metadatos de cada fotografía con el **nombre** del
+///   archivo almacenado en el directorio privado de la app. La imagen nunca se
+///   guarda como blob en SwiftData.
+///
+/// Como `AssistedWeekPlan` (V5), `RoutineFolder` (V6),
+/// `ExerciseMuscleProvenance` (V7) y `WorkoutSessionRoutineLink` (V8), este
+/// paso solo añade tablas: las de rutinas, sesiones, historial, carpetas y
+/// procedencia de una instalación existente no cambian y ninguna regla
+/// `deleteRule` puede arrastrar datos ajenos a Evolución Física.
+///
+/// La migración `V8 -> V9` es ligera (dos tablas vacías). No hay datos que
+/// conservar de Evolución Física porque la funcionalidad es nueva; el historial
+/// de entrenamientos de una instalación existente se conserva intacto.
+enum AppSchemaV9: VersionedSchema {
+    static var versionIdentifier: Schema.Version { Schema.Version(9, 0, 0) }
+
+    static var models: [any PersistentModel.Type] {
+        AppSchemaV8.models + [PhysicalProgressEntry.self, PhysicalProgressPhoto.self]
+    }
+}
+
 /// Plan de migración de SwiftData.
 ///
 /// Solo se registran las etapas que cambian de verdad la forma del esquema:
@@ -173,6 +206,10 @@ enum AppSchemaV8: VersionedSchema {
 ///   `WorkoutSessionRoutineLink` (rutina de cada sesión). Es ligera porque solo
 ///   crea una tabla vacía: no se altera ninguna tabla existente y las sesiones
 ///   antiguas quedan sin relación explícita.
+/// - `AppSchemaV8 -> AppSchemaV9`: añade las entidades
+///   `PhysicalProgressEntry` y `PhysicalProgressPhoto` (Evolución Física).
+///   También es ligera: solo crea tablas vacías y deja intactas las tablas de
+///   rutinas, sesiones e historial.
 ///
 /// `AppSchemaV2`, `AppSchemaV3` y `AppSchemaV4` siguen definidas (las usan los
 /// tests y documentan qué revisión introdujo cada campo), pero **no** llevan
@@ -191,14 +228,22 @@ enum AppSchemaV8: VersionedSchema {
 /// repetido impide abrir el contenedor.
 enum AppMigrationPlan: SchemaMigrationPlan {
     static var schemas: [any VersionedSchema.Type] {
-        [AppSchemaV1.self, AppSchemaV5.self, AppSchemaV6.self, AppSchemaV7.self, AppSchemaV8.self]
+        [
+            AppSchemaV1.self,
+            AppSchemaV5.self,
+            AppSchemaV6.self,
+            AppSchemaV7.self,
+            AppSchemaV8.self,
+            AppSchemaV9.self
+        ]
     }
     static var stages: [MigrationStage] {
         [
             .lightweight(fromVersion: AppSchemaV1.self, toVersion: AppSchemaV5.self),
             .lightweight(fromVersion: AppSchemaV5.self, toVersion: AppSchemaV6.self),
             .lightweight(fromVersion: AppSchemaV6.self, toVersion: AppSchemaV7.self),
-            .lightweight(fromVersion: AppSchemaV7.self, toVersion: AppSchemaV8.self)
+            .lightweight(fromVersion: AppSchemaV7.self, toVersion: AppSchemaV8.self),
+            .lightweight(fromVersion: AppSchemaV8.self, toVersion: AppSchemaV9.self)
         ]
     }
 }
@@ -309,7 +354,7 @@ enum StoreBootstrap {
     /// persistencia y migración siguen pasando su propio `storeURL` y, por
     /// tanto, siguen usando disco exactamente igual que antes.
     static func makeContainer(storeURL: URL? = nil) -> Outcome {
-        let schema = Schema(versionedSchema: AppSchemaV8.self)
+        let schema = Schema(versionedSchema: AppSchemaV9.self)
         let opensTemporaryStoreForTestHost: Bool = storeURL == nil && TestEnvironment.isTestHost
 
         do {

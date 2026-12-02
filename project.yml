@@ -111,6 +111,7 @@ targets:
         NSBluetoothPeripheralUsageDescription: "AppGym requiere acceso a Bluetooth para conectar con el sensor de pulso cardíaco."
         NSHealthShareUsageDescription: "Necesitamos acceder a tus pulsaciones para mostrar tu frecuencia cardíaca en el temporizador."
         NSHealthUpdateUsageDescription: "Necesitamos registrar tus sesiones de entrenamiento en Apple Health."
+        NSCameraUsageDescription: "AppGym usa la cámara para añadir fotografías a tus registros de Evolución Física."
     settings:
       base:
         PRODUCT_NAME: AppGym

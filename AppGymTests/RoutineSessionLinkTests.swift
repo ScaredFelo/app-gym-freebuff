@@ -979,11 +979,15 @@ final class RoutineSessionLinkTests: XCTestCase {
         })
         XCTAssertEqual(AppSchemaV8.versionIdentifier, Schema.Version(8, 0, 0))
         XCTAssertEqual(AppSchemaV7.versionIdentifier, Schema.Version(7, 0, 0))
-        XCTAssertEqual(AppMigrationPlan.schemas.count, 5)
-        XCTAssertEqual(AppMigrationPlan.stages.count, 4)
+        // El plan crece con cada versión que cambia la forma del esquema:
+        // V1, V5, V6, V7, V8 y V9 (Evolución Física, que solo añade tablas).
+        XCTAssertEqual(AppMigrationPlan.schemas.count, 6)
+        XCTAssertEqual(AppMigrationPlan.stages.count, 5)
+        // El plan termina en la versión vigente del contenedor (V9 desde
+        // Evolución Física, que solo añade dos tablas).
         XCTAssertEqual(
             AppMigrationPlan.schemas.last.map { (schema: any VersionedSchema.Type) -> String in String(describing: schema) },
-            Optional(String(describing: AppSchemaV8.self))
+            Optional(String(describing: AppSchemaV9.self))
         )
     }
 

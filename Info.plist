@@ -96,6 +96,8 @@
     <string>Necesitamos acceder a tus pulsaciones para mostrar tu frecuencia cardíaca en el temporizador.</string>
     <key>NSHealthUpdateUsageDescription</key>
     <string>Necesitamos registrar tus sesiones de entrenamiento en Apple Health.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>AppGym usa la cámara para añadir fotografías a tus registros de Evolución Física.</string>
     <key>NSSupportsLiveActivities</key>
     <true/>
     <key>UIBackgroundModes</key>

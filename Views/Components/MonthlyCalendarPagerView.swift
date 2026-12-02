@@ -32,15 +32,27 @@ private enum MonthlyCalendarMetrics {
 
 // MARK: - Paginated monthly calendar
 
-/// Calendario mensual paginado horizontalmente. El mes actual es siempre la
-/// página inicial (`monthOffset == 0`).
+/// Calendario mensual de Rendimiento.
+///
+/// La navegación entre meses se hace con los controles de la cabecera. No hay
+/// un `TabView` paginado interno: el gesto horizontal queda para el selector
+/// exterior de Progreso y así dos paginadores anidados no compiten por el mismo
+/// arrastre. El mes actual es siempre el desplazamiento `0`.
 struct MonthlyCalendarPagerView: View {
     let sessions: [WorkoutSession]
     let onSelectDate: (Date) -> Void
 
-    @State private var monthOffset: Int = 0
+    @Binding var monthOffset: Int
 
-    private static let monthOffsetRange: ClosedRange<Int> = -120...120
+    init(
+        monthOffset: Binding<Int>,
+        sessions: [WorkoutSession],
+        onSelectDate: @escaping (Date) -> Void
+    ) {
+        _monthOffset = monthOffset
+        self.sessions = sessions
+        self.onSelectDate = onSelectDate
+    }
 
     /// Días con entrenamiento finalizado. Usa el mismo criterio que la
     /// selección (`WorkoutDayCatalog`), así que todo día marcado abre sus
@@ -51,7 +63,6 @@ struct MonthlyCalendarPagerView: View {
 
     var body: some View {
         let days: Set<Date> = workoutDays
-        let offsets: [Int] = Array(Self.monthOffsetRange)
         let columns: [GridItem] = Array(
             repeating: GridItem(.flexible(), spacing: MonthlyCalendarMetrics.gridSpacing),
             count: 7
@@ -61,17 +72,11 @@ struct MonthlyCalendarPagerView: View {
             monthHeader
             weekdayHeader(columns: columns)
 
-            TabView(selection: $monthOffset) {
-                ForEach(offsets, id: \.self) { (offset: Int) in
-                    MonthGridPageView(
-                        monthOffset: offset,
-                        workoutDays: days,
-                        onSelectDate: onSelectDate
-                    )
-                    .tag(offset)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+            MonthGridPageView(
+                monthOffset: monthOffset,
+                workoutDays: days,
+                onSelectDate: onSelectDate
+            )
             .frame(height: MonthlyCalendarMetrics.gridHeight)
         }
     }
@@ -129,8 +134,7 @@ struct MonthlyCalendarPagerView: View {
     }
 
     private func shiftMonth(_ delta: Int) {
-        let next: Int = monthOffset + delta
-        guard next >= Self.monthOffsetRange.lowerBound, next <= Self.monthOffsetRange.upperBound else { return }
+        guard let next: Int = MonthlyCalendarNavigation.shiftedOffset(monthOffset, by: delta) else { return }
 
         withAnimation(.easeInOut(duration: 0.2)) {
             monthOffset = next

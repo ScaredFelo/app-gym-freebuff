@@ -26,43 +26,63 @@ public struct AnalyticsView: View {
     /// en lote que alimenta la gráfica y el mapa.
     @State private var provenance: MuscleProvenanceSnapshot = .loading
 
+    /// Sección visible y mes consultado de Rendimiento. Viven en el mismo
+    /// estado de presentación para que cambiar de sección no reinicie el mes y
+    /// los controles del calendario no cambien de sección.
+    @State private var navigation: ProgressNavigationState = ProgressNavigationState()
+
     public var body: some View {
         NavigationStack {
             ZStack {
                 TechnicalGridBackground()
 
-                ScrollView {
-                    VStack(spacing: 12.0) {
-                        // Weekly Volume Chart
-                        weeklyVolumeChartSection
+                VStack(spacing: 0.0) {
+                    ProgressSectionSwitcher(selection: sectionSelection)
+                        .padding(.horizontal, 16.0)
+                        .padding(.top, 8.0)
+                        .padding(.bottom, 6.0)
 
-                        // Monthly Workout Calendar
-                        monthlyCalendarSection
+                    TabView(selection: sectionSelection) {
+                        ScrollView {
+                            VStack(spacing: 12.0) {
+                                // Weekly Volume Chart
+                                weeklyVolumeChartSection
 
-                        // Muscle map of the last seven days (primary work only)
-                        muscleMapSection
+                                // Monthly Workout Calendar
+                                monthlyCalendarSection
 
-                        // Personal Records (PRs) - desplegable
-                        EndfieldDisclosure(
-                            code: "PR.01",
-                            title: "Récords personales",
-                            isExpanded: $showingPersonalRecords
-                        ) {
-                            personalRecordsSectionContent
+                                // Muscle map of the last seven days (primary work only)
+                                muscleMapSection
+
+                                // Personal Records (PRs) - desplegable
+                                EndfieldDisclosure(
+                                    code: "PR.01",
+                                    title: "Récords personales",
+                                    isExpanded: $showingPersonalRecords
+                                ) {
+                                    personalRecordsSectionContent
+                                }
+
+                                // Workout History & Total Volume - desplegable
+                                EndfieldDisclosure(
+                                    code: "LOG.02",
+                                    title: "Historial de sesiones",
+                                    isExpanded: $showingWorkoutHistory
+                                ) {
+                                    workoutHistorySectionContent
+                                }
+                            }
+                            .padding(.horizontal, 16.0)
+                            .padding(.vertical, 16.0)
                         }
+                        .tag(ProgressSection.performance)
 
-                        // Workout History & Total Volume - desplegable
-                        EndfieldDisclosure(
-                            code: "LOG.02",
-                            title: "Historial de sesiones",
-                            isExpanded: $showingWorkoutHistory
-                        ) {
-                            workoutHistorySectionContent
-                        }
+                        PhysicalProgressView(isActive: navigation.selectedSection == .physical)
+                            .tag(ProgressSection.physical)
                     }
-                    .padding(.horizontal, 16.0)
-                    .padding(.vertical, 16.0)
+                    .tabViewStyle(.page(indexDisplayMode: .never))
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .navigationTitle("PROGRESO")
             .navigationBarTitleDisplayMode(.inline)
@@ -162,12 +182,28 @@ public struct AnalyticsView: View {
 
     // MARK: - Monthly Workout Calendar
 
-    /// Calendario mensual paginado horizontalmente. Las sesiones se pasan al
-    /// componente para resaltar los días con entrenamiento y abrir el popup
-    /// diario existente al pulsar cualquier fecha.
+    private var sectionSelection: Binding<ProgressSection> {
+        return Binding(
+            get: { navigation.selectedSection },
+            set: { navigation.selectedSection = $0 }
+        )
+    }
+
+    private var monthlyCalendarOffset: Binding<Int> {
+        return Binding(
+            get: { navigation.monthlyCalendarOffset },
+            set: { navigation.monthlyCalendarOffset = $0 }
+        )
+    }
+
+    /// Calendario mensual de Rendimiento. Las sesiones se pasan al componente
+    /// para resaltar los días con entrenamiento y abrir el popup diario
+    /// existente al pulsar cualquier fecha. La navegación mensual usa los
+    /// controles del propio calendario, sin un paginador horizontal anidado.
     private var monthlyCalendarSection: some View {
         TacticalPanel(code: "CAL.01", title: "Calendario de entrenamientos", contentPadding: 12.0) {
             MonthlyCalendarPagerView(
+                monthOffset: monthlyCalendarOffset,
                 sessions: sessions,
                 onSelectDate: { (date: Date) in
                     selectDay(date)
