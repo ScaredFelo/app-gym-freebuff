@@ -117,14 +117,45 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
         return !measurementDraft.isEmpty
     }
 
+    /// `true` si el registro persistido tiene alguna medida. La acción de
+    /// limpiar todas las medidas solo se ofrece cuando hay algo que borrar.
+    var hasStoredMeasurements: Bool {
+        guard let entry = existingEntry else { return false }
+        return !entry.measurements.isEmpty
+    }
+
+    /// `true` si el borrador tiene algún valor que se pueda limpiar.
+    var canClearMeasurements: Bool {
+        return !measurementDraft.isEmpty
+    }
+
     /// El botón de guardado solo se habilita cuando hay algo que guardar. La
     /// validación de las medidas se hace al guardar para poder señalar el campo.
     var hasContent: Bool {
         return hasNote || hasMeasurements || allPhotoCount > 0
     }
 
+    /// `true` si el borrador difiere de lo guardado en las medidas.
+    ///
+    /// Se compara el borrador con el que se habría construido desde la entidad,
+    /// así una medida borrada cuenta como cambio aunque el registro se quede
+    /// sin contenido.
+    var hasMeasurementChanges: Bool {
+        guard let entry = existingEntry else { return false }
+        return PhysicalProgressMeasurementsDraft(measurements: entry.measurements) != measurementDraft
+    }
+
+    /// `true` si hay algo que guardar. En creación se exige contenido; en
+    /// edición también vale vaciar el registro (por ejemplo, borrar todas las
+    /// medidas de un día que solo tenía medidas) sin eliminarlo.
+    var hasUnsavedChanges: Bool {
+        guard let entry = existingEntry else { return hasContent }
+        let trimmedNotes: String = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entry.notes != trimmedNotes || hasMeasurementChanges
+    }
+
     var canSave: Bool {
-        return hasContent && !operationState.isBusy
+        return hasUnsavedChanges && !operationState.isBusy
     }
 
     var isSaving: Bool {
@@ -161,6 +192,19 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
         for field: PhysicalProgressMeasurementField
     ) {
         measurementDraft.setValue(value, for: field)
+    }
+
+    /// Vacía un campo del borrador. No persiste nada por sí solo: el cambio se
+    /// aplica al guardar, igual que el resto del formulario. Un campo vacío se
+    /// guarda como `nil`, nunca como cero.
+    func clearMeasurement(_ field: PhysicalProgressMeasurementField) {
+        measurementDraft.setValue("", for: field)
+    }
+
+    /// Vacía los diez campos del borrador. Las fotografías y la nota no se
+    /// tocan; el cambio se aplica al guardar.
+    func clearAllMeasurements() {
+        measurementDraft = PhysicalProgressMeasurementsDraft()
     }
 
     func removePendingPhoto(id: UUID) {
@@ -227,6 +271,36 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
         )
     }
 
+    @discardableResult
+    func replacePhoto(
+        _ photo: PhysicalProgressPhoto,
+        data: Data,
+        fileExtension: String,
+        storage: PhysicalProgressPhotoStorageService?,
+        context: ModelContext
+    ) async throws -> PhysicalProgressPhotoReplacement {
+        guard let storage else {
+            throw PhysicalProgressEntryEditorError.storageUnavailable
+        }
+        guard !data.isEmpty else {
+            throw PhysicalProgressEntryEditorError.emptyImage
+        }
+
+        let photoID: UUID = photo.id
+        guard operationState.begin(.replacingPhoto(photoID)) else {
+            throw PhysicalProgressEntryEditorError.operationInProgress
+        }
+        defer { operationState.finish(.replacingPhoto(photoID)) }
+
+        return try await PhysicalProgressService.replacePhotoAsync(
+            photo,
+            data: data,
+            fileExtension: fileExtension,
+            storage: storage,
+            in: context
+        )
+    }
+
     /// `true` si borrar la última fotografía dejaría el registro **persistido**
     /// sin ningún contenido. Se consulta el registro real y no el borrador: una
     /// nota o medida todavía no guardada no impide crear un registro vacío al
@@ -253,7 +327,10 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
         context: ModelContext,
         storage: PhysicalProgressPhotoStorageService?
     ) async throws -> PhysicalProgressEntry {
-        guard hasContent else {
+        // Crear un registro vacío sigue prohibido. En edición, dejar el
+        // registro sin contenido es una operación válida: el registro diario se
+        // conserva y solo se vacían sus campos.
+        guard hasContent || !isCreating else {
             throw PhysicalProgressEntryEditorError.emptyRecord
         }
 

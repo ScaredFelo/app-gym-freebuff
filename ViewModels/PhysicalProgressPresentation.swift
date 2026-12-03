@@ -1,4 +1,6 @@
 import Foundation
+import CoreGraphics
+import SwiftData
 
 // MARK: - Secciones de Progreso
 
@@ -66,6 +68,8 @@ enum PhysicalProgressOperation: Equatable {
     case saving
     case addingPhoto
     case removingPhoto(UUID)
+    case replacingPhoto(UUID)
+    case deletingEntry
 
     var isBusy: Bool {
         return self != .idle
@@ -73,9 +77,9 @@ enum PhysicalProgressOperation: Equatable {
 
     var isChangingPhoto: Bool {
         switch self {
-        case .addingPhoto, .removingPhoto:
+        case .addingPhoto, .removingPhoto, .replacingPhoto:
             return true
-        case .idle, .saving:
+        case .idle, .saving, .deletingEntry:
             return false
         }
     }
@@ -323,6 +327,9 @@ enum MonthlyCalendarNavigation {
 /// La galería no mantiene una segunda colección persistente: esta lista se
 /// reconstruye a partir de los registros y de los metadatos reales cada vez que
 /// se recarga la pantalla.
+///
+/// `entry` es la relación real de la fotografía y la única fuente para abrir el
+/// detalle diario. No se busca el registro comparando fechas ni nombres.
 struct PhysicalProgressGalleryItem: Identifiable {
     let id: UUID
     let photo: PhysicalProgressPhoto
@@ -361,6 +368,158 @@ enum PhysicalProgressGalleryBuilder {
             }
             return lhs.id.uuidString < rhs.id.uuidString
         }
+    }
+}
+
+// MARK: - Disposición masonry
+
+/// Métricas de una celda masonry.
+///
+/// La altura se deriva del ancho de la columna y de la proporción real de la
+/// imagen (`ancho / alto`). No se recorta el archivo ni se deforma: si una
+/// imagen es extrema, la proporción de la celda se limita y la imagen se ajusta
+/// dentro con `scaledToFit`, dejando un margen del color de fondo. El archivo
+/// original nunca se modifica.
+enum PhysicalProgressMasonryMetrics {
+    /// Dos columnas en iPhone, como pide la fase 02.3.
+    static let columnCount: Int = 2
+
+    /// Separación uniforme entre celdas y entre columnas.
+    static let spacing: CGFloat = 6.0
+
+    /// Proporción de reserva mientras no se conoce la imagen. Es la de una
+    /// fotografía vertical habitual (3:4).
+    static let defaultAspectRatio: CGFloat = 0.75
+
+    /// Límites para no generar celdas desproporcionadas. No recortan la imagen:
+    /// solo limitan el contenedor en el que se ajusta.
+    static let minimumAspectRatio: CGFloat = 0.55
+    static let maximumAspectRatio: CGFloat = 1.60
+
+    /// Normaliza una proporción conocida y la limita al rango visual.
+    static func clampedAspectRatio(_ ratio: CGFloat) -> CGFloat {
+        guard ratio.isFinite, ratio > 0.0 else {
+            return defaultAspectRatio
+        }
+        return min(max(ratio, minimumAspectRatio), maximumAspectRatio)
+    }
+
+    /// Proporción `ancho / alto` a partir de las dimensiones de una imagen.
+    /// Un tamaño inválido o no finito no produce una celda de altura cero.
+    static func normalizedAspectRatio(width: CGFloat, height: CGFloat) -> CGFloat {
+        guard width.isFinite, height.isFinite, width > 0.0, height > 0.0 else {
+            return defaultAspectRatio
+        }
+        return clampedAspectRatio(width / height)
+    }
+
+    /// Altura de la celda para un ancho de columna y una proporción dados.
+    /// Un ancho inválido devuelve cero; una proporción inválida usa la de
+    /// reserva.
+    static func cellHeight(width: CGFloat, aspectRatio: CGFloat) -> CGFloat {
+        guard width.isFinite, width > 0.0 else {
+            return 0.0
+        }
+        return width / clampedAspectRatio(aspectRatio)
+    }
+}
+
+/// Reparte las fotografías visibles en dos columnas independientes.
+///
+/// El reparto es alterno y estable: una celda nunca cambia de columna cuando
+/// termina de cargar su miniatura. Cada columna conserva el orden cronológico
+/// recibido (más recientes primero) y las alturas reales las fija cada imagen.
+/// La carga por páginas de la vista limita cuántas celdas se construyen a la vez.
+enum PhysicalProgressMasonryPlanner {
+    /// Columnas visibles. Las fotografías con una asignación previa conservan
+    /// su columna; las nuevas van a la columna con menos celdas. Sin
+    /// asignaciones, el reparto empieza alternando.
+    static func columns(
+        for items: [PhysicalProgressGalleryItem],
+        assignments: [UUID: Int] = [:]
+    ) -> [[PhysicalProgressGalleryItem]] {
+        var result: [[PhysicalProgressGalleryItem]] = Array(
+            repeating: [],
+            count: PhysicalProgressMasonryMetrics.columnCount
+        )
+        var counts: [Int] = Array(repeating: 0, count: PhysicalProgressMasonryMetrics.columnCount)
+
+        for item in items {
+            let column: Int
+            if let assigned = assignments[item.id],
+               assigned >= 0,
+               assigned < PhysicalProgressMasonryMetrics.columnCount {
+                column = assigned
+            } else {
+                column = shortestColumn(counts)
+            }
+            result[column].append(item)
+            counts[column] += 1
+        }
+        return result
+    }
+
+    /// Calcula la asignación completa conservando las columnas ya conocidas.
+    /// Eliminar una fotografía no mueve a las demás; añadir una nueva la coloca
+    /// en la columna más corta. Es la operación que usa la vista tras una
+    /// recarga, una sustitución o una baja.
+    static func assignments(
+        for items: [PhysicalProgressGalleryItem],
+        keeping existing: [UUID: Int]
+    ) -> [UUID: Int] {
+        var updated: [UUID: Int] = [:]
+        var counts: [Int] = Array(repeating: 0, count: PhysicalProgressMasonryMetrics.columnCount)
+
+        for item in items {
+            guard let column = existing[item.id],
+                  column >= 0,
+                  column < PhysicalProgressMasonryMetrics.columnCount else {
+                continue
+            }
+            updated[item.id] = column
+            counts[column] += 1
+        }
+
+        for item in items where updated[item.id] == nil {
+            let column: Int = shortestColumn(counts)
+            updated[item.id] = column
+            counts[column] += 1
+        }
+        return updated
+    }
+
+    /// Primera columna con el menor número de celdas. El desempate es estable
+    /// (siempre la de índice menor), así el reparto es determinista.
+    private static func shortestColumn(_ counts: [Int]) -> Int {
+        var selected: Int = 0
+        for index in counts.indices where counts[index] < counts[selected] {
+            selected = index
+        }
+        return selected
+    }
+}
+
+/// Reglas de navegación de la galería al registro diario.
+///
+/// La fotografía ya contiene su registro mediante la relación SwiftData. Solo
+/// se comprueba que ese registro siga vivo antes de abrirlo; nunca se busca
+/// otro registro por fecha ni se crea uno nuevo.
+enum PhysicalProgressGalleryNavigation {
+    static func isEntryAvailable(for item: PhysicalProgressGalleryItem) -> Bool {
+        return !item.entry.isDeleted
+    }
+}
+
+/// Política compartida por el detalle y el visor de la galería.
+///
+/// Una fotografía individual no puede dejar el registro completamente vacío:
+/// si es la última y no hay nota ni medidas, se rechaza. Para vaciar el día se
+/// usa la eliminación completa del registro. Es la misma regla de la fase 02.2,
+/// extraída para que ambos puntos de entrada no puedan divergir.
+enum PhysicalProgressPhotoRemovalPolicy {
+    static func wouldLeaveEntryEmpty(_ entry: PhysicalProgressEntry) -> Bool {
+        let hasNote: Bool = !entry.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return entry.photos.count <= 1 && !hasNote && entry.measurements.isEmpty
     }
 }
 

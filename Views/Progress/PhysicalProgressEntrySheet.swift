@@ -11,27 +11,38 @@ struct PhysicalProgressDaySheet: View {
     let day: PhysicalProgressDay
     let storage: PhysicalProgressPhotoStorageService?
     let onChanged: () -> Void
+    /// Cierre opcional distinto de `dismiss()`. La galería lo usa para volver a
+    /// la fotografía que abrió el registro sin cerrar el visor a pantalla
+    /// completa. En el calendario se omite y la hoja se cierra normalmente.
+    let onRequestClose: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var currentEntry: PhysicalProgressEntry?
     @State private var isEditing: Bool
+    @State private var didDeleteEntry: Bool = false
 
     init(
         day: PhysicalProgressDay,
         entry: PhysicalProgressEntry?,
         storage: PhysicalProgressPhotoStorageService?,
-        onChanged: @escaping () -> Void
+        onChanged: @escaping () -> Void,
+        onRequestClose: (() -> Void)? = nil
     ) {
         self.day = day
         self.storage = storage
         self.onChanged = onChanged
+        self.onRequestClose = onRequestClose
         _currentEntry = State(initialValue: entry)
         _isEditing = State(initialValue: entry == nil)
     }
 
     var body: some View {
         Group {
-            if let entry: PhysicalProgressEntry = currentEntry, !isEditing {
+            if didDeleteEntry {
+                // Mientras la hoja se cierra no se vuelve a construir el editor
+                // de creación para un día cuyo registro ya no existe.
+                Color.clear
+            } else if let entry: PhysicalProgressEntry = currentEntry, !isEditing {
                 PhysicalProgressEntryDetailView(
                     day: day,
                     entry: entry,
@@ -40,8 +51,21 @@ struct PhysicalProgressDaySheet: View {
                         isEditing = true
                     },
                     onChanged: onChanged,
-                    onClose: {
+                    onDeleted: {
+                        // El registro ya no existe: no se conserva ninguna
+                        // referencia y la hoja se cierra tras refrescar la
+                        // pantalla que la presentó.
+                        didDeleteEntry = true
+                        currentEntry = nil
+                        onChanged()
                         dismiss()
+                    },
+                    onClose: {
+                        if let onRequestClose {
+                            onRequestClose()
+                        } else {
+                            dismiss()
+                        }
                     }
                 )
             } else {

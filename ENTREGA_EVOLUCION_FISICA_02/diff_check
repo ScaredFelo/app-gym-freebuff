@@ -1,3 +1,0 @@
-Comando: git -c core.autocrlf=false diff --check
-Salida: (vacía; sin errores de whitespace)
-Exit: 0

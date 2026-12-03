@@ -38,9 +38,9 @@ Eres un desarrollador experto en iOS y SwiftUI encargado del desarrollo, manteni
 ---
 ## Protección de datos, persistencia e integridad
 
-### Protección de rutinas personales
+### Rutinas iniciales y plantillas originales
 
-Existen cinco rutinas personales iniciales que deben considerarse datos protegidos:
+Las cinco rutinas iniciales son **plantillas originales de AppGym**, identificadas por UUID estables:
 
 | Rutina | UUID |
 |---|---|
@@ -52,11 +52,27 @@ Existen cinco rutinas personales iniciales que deben considerarse datos protegid
 
 Reglas:
 
-1. Nunca eliminar, sobrescribir, reconstruir ni sustituir estas rutinas automáticamente.
+1. Conservar sus definiciones originales en el catálogo interno y en el generador mientras existan en el proyecto. Su descubrimiento e incorporación como easter egg se implementará en una fase futura; no implementarlo todavía.
 2. Nunca identificarlas exclusivamente por su nombre. Utilizar sus UUID estables.
-3. Conservar su identidad, nombre, procedencia, orden, estado de archivo, ejercicios, relaciones, series, repeticiones, pesos, descansos, notas y configuración.
-4. Una importación o restauración no puede provocar la pérdida de estas rutinas.
-5. Si existe un conflicto que no puede resolverse con seguridad, detener la operación y comunicarlo. No elegir silenciosamente qué información conservar.
+3. Una restauración normal restaura **exactamente las rutinas contenidas en el archivo**. No inserta automáticamente estas cinco si no aparecen en él, no las conserva por encima de lo que declara el backup y no añade excepciones especiales en `BackupManager`.
+4. No duplicar rutinas ni sobrescribir una rutina del archivo con una plantilla que no esté en él.
+5. Las rutinas del usuario se restauran conforme al contenido del backup. Si existe un conflicto que no puede resolverse con seguridad, detener la operación y comunicarlo; no elegir silenciosamente qué información conservar.
+
+### Coordinación de operaciones de Evolución Física
+
+`PhysicalProgressOperationCoordinator.shared` es el acceso exclusivo global del proceso para el estado físico y sus archivos. Debe cubrir la operación completa, no solo el `context.save()`:
+
+1. Pasan por el coordinador el alta, la sustitución y el borrado de fotografías; el borrado de un registro; los cambios de nota o medidas; la creación de registros con fotos; la copia automática; la exportación con Evolución Física; la restauración completa; y las escrituras o borrados directos de `PhysicalProgressPhotoStorageService`.
+2. Las rutas síncronas usan `tryAcquire` y fallan con `PhysicalProgressOperationError.operationInProgress` si otra operación tiene el acceso. Nunca esperan bloqueando el hilo principal.
+3. Las rutas asíncronas usan `acquire`. Si el acceso está libre, lo obtienen directamente; si está ocupado, se encolan en una cola FIFO de continuaciones y la tarea queda suspendida hasta que el propietario libere el lease o la tarea se cancele. No hay sondeo con `Task.yield`. La cancelación retira la solicitud pendiente de la cola; la concesión y la cancelación se deciden bajo el mismo lock. El lease se libera con `defer` en éxito, error y cancelación.
+4. No se anida una adquisición. Las funciones que ya trabajan bajo un lease usan las variantes internas `...Uncoordinated` de almacenamiento o los métodos privados de `BackupManager`; una ruta nueva no debe llamar a esas variantes fuera de una operación coordinada.
+5. El coordinador no transfiere `ModelContext` ni entidades SwiftData entre actores. La sección crítica se ejecuta en el actor que ya posee el contexto.
+6. No se sustituye este mecanismo por un `isBusy` de ViewModel ni por la desactivación de botones: dos ViewModels o dos tareas pueden competir por el mismo estado.
+7. Toda exportación o copia que lea metadatos y bytes conjuntamente, y toda restauración que prepare o aplique archivos, debe mantener el lease durante la lectura, la escritura, la relectura y la verificación.
+
+La suite declarada de 02.4.3 es 1.014 pruebas (180 relacionadas con Evolución Física); `EXPECTED_TESTS` del workflow permanece en 834 hasta que exista autorización expresa para actualizarlo.
+
+Las pruebas de concurrencia usan observadores internos de encolado y concesión para demostrar que una tarea llegó realmente a esperar. No deben usarse `sleep`, esperas temporales ni `Task.yield` como sincronización. Esos observadores no son API pública ni participan en el comportamiento de producción.
 
 ### Protección del historial de entrenamiento
 

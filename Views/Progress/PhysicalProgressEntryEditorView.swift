@@ -15,7 +15,10 @@ struct PhysicalProgressEntryEditorView: View {
     @StateObject private var viewModel: PhysicalProgressEntryEditorViewModel
     @State private var showAddPhoto: Bool = false
     @State private var viewerSelection: PhysicalProgressPhotoSelection?
+    @State private var pendingReplacementSelection: PhysicalProgressPhotoSelection?
+    @State private var replacementSelection: PhysicalProgressPhotoSelection?
     @State private var deletionTarget: PhysicalProgressDeletionTarget?
+    @State private var showClearMeasurementsConfirmation: Bool = false
     @State private var notice: PhysicalProgressNotice?
     @State private var photoRevision: Int = 0
 
@@ -53,7 +56,7 @@ struct PhysicalProgressEntryEditorView: View {
                 measurementsSection
                 noteSection
 
-                if !viewModel.hasContent {
+                if viewModel.isCreating && !viewModel.hasContent {
                     Text("AÑADE FOTOGRAFÍAS, MEDIDAS O UNA NOTA PARA PODER GUARDAR")
                         .font(EndfieldFont.label(7.5))
                         .tracking(0.6)
@@ -94,15 +97,34 @@ struct PhysicalProgressEntryEditorView: View {
             .presentationDetents([.medium, .large])
             .presentationBackground(EndfieldPalette.bgPrimary)
         }
-        .fullScreenCover(item: $viewerSelection) { (selection: PhysicalProgressPhotoSelection) in
+        .fullScreenCover(
+            item: $viewerSelection,
+            onDismiss: {
+                if let pending: PhysicalProgressPhotoSelection = pendingReplacementSelection {
+                    pendingReplacementSelection = nil
+                    replacementSelection = pending
+                }
+            }
+        ) { (selection: PhysicalProgressPhotoSelection) in
             PhysicalProgressPhotoViewer(
                 fileName: selection.photo.fileName,
                 storage: storage,
                 title: selection.photo.category?.title ?? "SIN CATEGORÍA",
                 subtitle: viewModel.day.map { (day: PhysicalProgressDay) -> String in
                     return PhysicalProgressDisplay.shortDate(day)
-                } ?? ""
+                } ?? "",
+                onReplace: {
+                    pendingReplacementSelection = PhysicalProgressPhotoSelection(photo: selection.photo)
+                    viewerSelection = nil
+                }
             )
+        }
+        .sheet(item: $replacementSelection) { (selection: PhysicalProgressPhotoSelection) in
+            PhysicalProgressReplacePhotoSheet(category: selection.photo.category) { (data: Data, fileExtension: String) in
+                replace(selection.photo, data: data, fileExtension: fileExtension)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationBackground(EndfieldPalette.bgPrimary)
         }
         .confirmationDialog(
             "¿Eliminar fotografía?",
@@ -355,8 +377,48 @@ struct PhysicalProgressEntryEditorView: View {
                         measurementField(field)
                     }
                 }
+
+                if viewModel.canClearMeasurements {
+                    Button {
+                        showClearMeasurementsConfirmation = true
+                    } label: {
+                        HStack(spacing: 5.0) {
+                            Image(systemName: "eraser")
+                                .font(.system(size: 10.0, weight: .bold))
+                            Text("BORRAR TODAS LAS MEDIDAS")
+                        }
+                    }
+                    .buttonStyle(
+                        EndfieldSecondaryButtonStyle(
+                            fullWidth: true,
+                            compact: true,
+                            tint: EndfieldPalette.accentRed
+                        )
+                    )
+                    .disabled(viewModel.operationState.isBusy)
+                    .opacity(viewModel.operationState.isBusy ? 0.45 : 1.0)
+
+                    Text("LAS MEDIDAS BORRADAS SE APLICAN AL GUARDAR")
+                        .font(EndfieldFont.label(6.5))
+                        .tracking(0.5)
+                        .foregroundStyle(EndfieldPalette.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.55)
+                }
             }
             .disabled(viewModel.isSaving)
+            .confirmationDialog(
+                "Borrar todas las medidas",
+                isPresented: $showClearMeasurementsConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Borrar medidas", role: .destructive) {
+                    viewModel.clearAllMeasurements()
+                }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text("Los diez campos quedarán vacíos. Las fotografías y la nota no cambian. El cambio se aplica al pulsar GUARDAR CAMBIOS.")
+            }
         }
     }
 
@@ -384,6 +446,19 @@ struct PhysicalProgressEntryEditorView: View {
                 .keyboardType(.decimalPad)
                 .tacticalField(alignment: .trailing)
                 .accessibilityLabel("\(field.title), \(field.unit)")
+
+                if !viewModel.measurementDraft.value(for: field).isEmpty {
+                    Button {
+                        viewModel.clearMeasurement(field)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.0, weight: .semibold))
+                            .foregroundStyle(EndfieldPalette.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.operationState.isBusy)
+                    .accessibilityLabel("Borrar \(field.title)")
+                }
 
                 Text(field.unit)
                     .font(EndfieldFont.label(7.0))
@@ -442,6 +517,38 @@ struct PhysicalProgressEntryEditorView: View {
             } catch {
                 notice = PhysicalProgressNotice(
                     title: "No se pudo añadir la fotografía",
+                    message: PhysicalProgressViewModel.message(for: error)
+                )
+            }
+        }
+    }
+
+    private func replace(
+        _ photo: PhysicalProgressPhoto,
+        data: Data,
+        fileExtension: String
+    ) {
+        Task { @MainActor in
+            do {
+                let replacement: PhysicalProgressPhotoReplacement = try await viewModel.replacePhoto(
+                    photo,
+                    data: data,
+                    fileExtension: fileExtension,
+                    storage: storage,
+                    context: modelContext
+                )
+                photoRevision += 1
+                onChanged()
+
+                if replacement.hasOrphanedFile {
+                    notice = PhysicalProgressNotice(
+                        title: "Fotografía sustituida",
+                        message: "La nueva imagen ya está guardada, pero el archivo anterior «\(replacement.previousFileName)» no se pudo retirar del almacenamiento privado."
+                    )
+                }
+            } catch {
+                notice = PhysicalProgressNotice(
+                    title: "No se pudo sustituir la fotografía",
                     message: PhysicalProgressViewModel.message(for: error)
                 )
             }

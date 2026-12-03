@@ -147,7 +147,19 @@ struct PhysicalProgressPhotoStorageService {
     ///   - data: bytes de la imagen. Un `Data` vacío se rechaza.
     ///   - fileExtension: extensión sin punto; `jpeg` se normaliza a `jpg`.
     /// - Returns: nombre relativo del archivo, único dentro del directorio.
+    ///
+    /// La operación completa se ejecuta bajo el coordinador global. Las rutas
+    /// internas que ya tienen un lease (por ejemplo, un alta de registro con
+    /// varias fotos) usan `saveUncoordinated` para no anidar adquisiciones.
     func save(data: Data, fileExtension: String = "jpg") throws -> String {
+        return try PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try saveUncoordinated(data: data, fileExtension: fileExtension)
+        }
+    }
+
+    /// Variante interna de `save` para llamantes que ya poseen el lease del
+    /// coordinador. No debe usarse fuera de una operación coordinada.
+    func saveUncoordinated(data: Data, fileExtension: String = "jpg") throws -> String {
         guard !data.isEmpty else {
             throw PhysicalProgressPhotoStorageError.emptyData
         }
@@ -189,16 +201,40 @@ struct PhysicalProgressPhotoStorageService {
         data: Data,
         fileExtension: String = "jpg"
     ) async throws -> String {
+        return try await PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try await saveAsyncUncoordinated(
+                rootDirectory: rootDirectory,
+                data: data,
+                fileExtension: fileExtension
+            )
+        }
+    }
+
+    /// Variante interna asíncrona para llamantes que ya poseen el lease. No
+    /// debe usarse fuera de una operación coordinada.
+    static func saveAsyncUncoordinated(
+        rootDirectory: URL,
+        data: Data,
+        fileExtension: String = "jpg"
+    ) async throws -> String {
         return try await Task.detached(priority: .userInitiated) {
             let service: PhysicalProgressPhotoStorageService = PhysicalProgressPhotoStorageService(
                 rootDirectory: rootDirectory
             )
-            return try service.save(data: data, fileExtension: fileExtension)
+            return try service.saveUncoordinated(data: data, fileExtension: fileExtension)
         }.value
     }
 
     func saveAsync(data: Data, fileExtension: String = "jpg") async throws -> String {
         return try await Self.saveAsync(
+            rootDirectory: rootDirectory,
+            data: data,
+            fileExtension: fileExtension
+        )
+    }
+
+    func saveAsyncUncoordinated(data: Data, fileExtension: String = "jpg") async throws -> String {
+        return try await Self.saveAsyncUncoordinated(
             rootDirectory: rootDirectory,
             data: data,
             fileExtension: fileExtension
@@ -299,6 +335,14 @@ struct PhysicalProgressPhotoStorageService {
     /// - Throws: `fileNotFound` si ya no existe, `removeFailed` si el sistema
     ///   no puede borrarlo.
     func remove(fileName: String) throws {
+        try PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try removeUncoordinated(fileName: fileName)
+        }
+    }
+
+    /// Variante interna de `remove` para llamantes que ya poseen el lease. No
+    /// debe usarse fuera de una operación coordinada.
+    func removeUncoordinated(fileName: String) throws {
         let url: URL = try validatedURL(for: fileName)
         guard fileManager.fileExists(atPath: url.path) else {
             throw PhysicalProgressPhotoStorageError.fileNotFound(fileName)
@@ -321,24 +365,51 @@ struct PhysicalProgressPhotoStorageService {
     ///   que usa la compensación: retirar algo que ya no está no es un error.
     @discardableResult
     func removeIfPresent(fileName: String) throws -> Bool {
+        try PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try removeIfPresentUncoordinated(fileName: fileName)
+        }
+    }
+
+    /// Variante interna de `removeIfPresent` para llamantes que ya poseen el
+    /// lease. No debe usarse fuera de una operación coordinada.
+    @discardableResult
+    func removeIfPresentUncoordinated(fileName: String) throws -> Bool {
         guard fileExists(fileName: fileName) else { return false }
-        try remove(fileName: fileName)
+        try removeUncoordinated(fileName: fileName)
         return true
     }
 
     /// Variante asíncrona de `removeIfPresent` para no bloquear el hilo
     /// principal al eliminar archivos de imagen.
     static func removeIfPresentAsync(rootDirectory: URL, fileName: String) async throws -> Bool {
+        return try await PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try await removeIfPresentAsyncUncoordinated(
+                rootDirectory: rootDirectory,
+                fileName: fileName
+            )
+        }
+    }
+
+    /// Variante interna asíncrona para llamantes que ya poseen el lease. No
+    /// debe usarse fuera de una operación coordinada.
+    static func removeIfPresentAsyncUncoordinated(rootDirectory: URL, fileName: String) async throws -> Bool {
         return try await Task.detached(priority: .userInitiated) {
             let service: PhysicalProgressPhotoStorageService = PhysicalProgressPhotoStorageService(
                 rootDirectory: rootDirectory
             )
-            return try service.removeIfPresent(fileName: fileName)
+            return try service.removeIfPresentUncoordinated(fileName: fileName)
         }.value
     }
 
     func removeIfPresentAsync(fileName: String) async throws -> Bool {
         return try await Self.removeIfPresentAsync(
+            rootDirectory: rootDirectory,
+            fileName: fileName
+        )
+    }
+
+    func removeIfPresentAsyncUncoordinated(fileName: String) async throws -> Bool {
+        return try await Self.removeIfPresentAsyncUncoordinated(
             rootDirectory: rootDirectory,
             fileName: fileName
         )

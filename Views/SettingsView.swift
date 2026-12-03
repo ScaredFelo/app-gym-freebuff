@@ -152,6 +152,9 @@ struct SettingsView: View {
     @State private var backupDocument: WorkoutBackupDocument?
     @State private var backupFileName: String = BackupManager.defaultFileName()
     @State private var backupExportWarnings: [String] = []
+    @State private var backupExportSummaryText: String = ""
+    @State private var isExportingBackup: Bool = false
+    @State private var isShowingPhotoExportChoice: Bool = false
     @State private var safetyCopies: [PreImportBackup] = []
     @State private var safetyCopyPendingRestore: PreImportBackup?
 
@@ -162,7 +165,7 @@ struct SettingsView: View {
 
     /// Cabeceras del mensaje final. La revisión compartida añade los avisos de
     /// integridad.
-    private static let importSuccessLead: String = "Importación completada. Se han restaurado las rutinas, las sesiones de entrenamiento y los ajustes del archivo, y se ha guardado una copia automática de los datos anteriores."
+    private static let importSuccessLead: String = "Importación completada. Se han restaurado las rutinas, las sesiones de entrenamiento y los ajustes del archivo, y se ha guardado una copia automática de los datos anteriores. Si la copia incluye Evolución Física, también se han restaurado sus registros y fotografías."
     private static let safetyCopySuccessLead: String = "Copia automática restaurada. Se han recuperado los datos tal y como estaban antes de esa importación."
 
     private var availablePlates: [Double] {
@@ -281,12 +284,29 @@ struct SettingsView: View {
                 showFileImporter = true
             }
         } message: {
-            Text("Al importar un archivo se sobrescribirán las rutinas y las sesiones de entrenamiento actuales. ¿Quieres continuar?")
+            Text("Al importar un archivo se sobrescribirán las rutinas y las sesiones de entrenamiento actuales. Si la copia incluye Evolución Física, también se sustituirán sus registros y fotografías. ¿Quieres continuar?")
         }
         .alert("Copia de seguridad", isPresented: $showBackupResultAlert) {
             Button("Entendido", role: .cancel) {}
         } message: {
             Text(backupResultMessage)
+        }
+        .confirmationDialog(
+            "¿Incluir fotografías de Evolución Física?",
+            isPresented: $isShowingPhotoExportChoice,
+            titleVisibility: .visible
+        ) {
+            Button("Incluir fotografías") {
+                exportBackup(includePhotos: true)
+            }
+
+            Button("Excluir fotografías") {
+                exportBackup(includePhotos: false)
+            }
+
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Las fotografías pueden aumentar considerablemente el tamaño de la copia de seguridad. Puedes incluirlas para conservar tu evolución física o excluirlas para generar una copia más ligera.")
         }
         .alert(
             "Cuidado: sobrescritura de datos",
@@ -755,8 +775,22 @@ struct SettingsView: View {
                     onExportTapped: { () -> Void in exportBackup() },
                     onImportTapped: { () -> Void in showImportWarningAlert = true }
                 )
+                .disabled(isExportingBackup)
 
-                Text("Exporta o restaura rutinas, ejercicios, sesiones de entrenamiento y ajustes del gimnasio en un archivo JSON.")
+                if isExportingBackup {
+                    HStack(spacing: 8.0) {
+                        ProgressView()
+                            .tint(EndfieldPalette.accentCyan)
+
+                        Text("PREPARANDO COPIA DE SEGURIDAD...")
+                            .font(EndfieldFont.label(8.0))
+                            .tracking(0.9)
+                            .foregroundStyle(EndfieldPalette.textSecondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+
+                Text("Exporta o restaura rutinas, ejercicios, sesiones de entrenamiento, ajustes del gimnasio y Evolución Física en un archivo JSON.")
                     .font(EndfieldFont.mono(9.0))
                     .foregroundStyle(EndfieldPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -860,22 +894,74 @@ struct SettingsView: View {
     // MARK: - Copia de seguridad
 
     private func exportBackup() {
+        guard !isExportingBackup else { return }
+
         do {
-            let result: BackupExportResult = try BackupManager.createBackup(context: modelContext)
-            backupDocument = result.document
-            backupExportWarnings = result.report.warnings.map(\.message)
-            backupFileName = BackupManager.defaultFileName()
-            showFileExporter = true
+            let summary: PhysicalProgressBackupSummary = try BackupManager.physicalProgressSummary(
+                context: modelContext
+            )
+            guard summary.photoCount > 0 else {
+                // Sin fotografías no hay nada que preguntar: se mantiene el
+                // comportamiento de siempre y la copia ligera.
+                exportBackup(includePhotos: false)
+                return
+            }
+            isShowingPhotoExportChoice = true
         } catch {
             backupExportWarnings = []
             presentBackupResult(message: error.localizedDescription)
         }
     }
 
+    private func exportBackup(includePhotos: Bool) {
+        guard !isExportingBackup else { return }
+        isExportingBackup = true
+
+        Task { @MainActor in
+            do {
+                let result: BackupExportResult = try await BackupManager.createBackupIncludingPhysicalProgressAsync(
+                    context: modelContext,
+                    includePhotos: includePhotos
+                )
+                backupDocument = result.document
+                // La exclusión de fotos es una decisión del usuario, no un
+                // problema de integridad: se resume aparte y no se mezcla con
+                // los avisos técnicos.
+                backupExportWarnings = result.report.warnings
+                    .filter { (issue: BackupIssue) -> Bool in
+                        return issue.code != .physicalProgressPhotosNotIncluded
+                    }
+                    .map(\.message)
+                backupExportSummaryText = Self.exportSummary(for: result)
+                backupFileName = BackupManager.defaultFileName()
+                isExportingBackup = false
+                showFileExporter = true
+            } catch {
+                isExportingBackup = false
+                backupExportWarnings = []
+                backupExportSummaryText = ""
+                presentBackupResult(message: error.localizedDescription)
+            }
+        }
+    }
+
+    private static func exportSummary(for result: BackupExportResult) -> String {
+        if result.includesPhysicalProgressPhotos && result.includedPhotoCount > 0 {
+            return "Evolución Física: se han incluido \(result.includedPhysicalProgressEntryCount) registro(s) y \(result.includedPhotoCount) fotografía(s)."
+        }
+        if result.includedPhysicalProgressEntryCount > 0 {
+            return "Evolución Física: se han incluido \(result.includedPhysicalProgressEntryCount) registro(s) sin fotografías, con sus medidas y notas."
+        }
+        return ""
+    }
+
     private func handleExportResult(_ result: Result<URL, Error>) {
         switch result {
         case .success:
             var message: String = "Exportación completada. El archivo incluye tus rutinas, ejercicios, sesiones de entrenamiento y ajustes del gimnasio."
+            if !backupExportSummaryText.isEmpty {
+                message += "\n\n" + backupExportSummaryText
+            }
             if !backupExportWarnings.isEmpty {
                 message += "\n\nAvisos de integridad:\n" + backupExportWarnings.map { "• \($0)" }.joined(separator: "\n")
             }
@@ -1382,6 +1468,16 @@ struct BackupImportReviewSheet: View {
 
     private static func successMessage(result: BackupImportResult, lead: String) -> String {
         var message: String = lead
+        if result.importedPhysicalProgressEntryCount > 0 {
+            if result.importedPhotoCount > 0 {
+                message += "\n\nEvolución Física: se han restaurado \(result.importedPhysicalProgressEntryCount) registro(s) y \(result.importedPhotoCount) fotografía(s)."
+            } else {
+                message += "\n\nEvolución Física: se han restaurado \(result.importedPhysicalProgressEntryCount) registro(s) sin fotografías, con sus medidas y notas."
+            }
+        }
+        if !result.orphanedPhotoFileNames.isEmpty {
+            message += "\n\nNo se pudieron retirar \(result.orphanedPhotoFileNames.count) archivo(s) antiguo(s) de Evolución Física. La restauración se completó, pero esos archivos no se están usando."
+        }
         if !result.report.warnings.isEmpty {
             message += "\n\nAvisos:\n" + result.report.warnings.map { "• \($0.message)" }.joined(separator: "\n")
         }

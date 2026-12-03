@@ -231,7 +231,7 @@ Lo usan `ActiveWorkoutViewModel` (descartar entrenamiento) y `AnalyticsView` (bo
 - Un único guardado con rollback; si falla, `saveFailed` + `revertedSessionIDs` y **no** se anuncia nada como eliminado ni cerrado.
 - Nunca toca la sesión que se va a reanudar (`keeping: activeWorkoutID`).
 
-### 5.5 Protección de las 5 rutinas personales
+### 5.5 Rutinas iniciales y plantillas originales
 
 Rutinas sembradas con UUID estables:
 
@@ -243,7 +243,9 @@ Rutinas sembradas con UUID estables:
 | UPPER | `6F0E1A10-0004-4000-8000-000000000004` |
 | LOWER | `6F0E1A10-0005-4000-8000-000000000005` |
 
-`seededRoutineIdentifiers` solo sirve para reconocerlas al sembrar y en migraciones: **no** les da trato especial en la interfaz. Las reglas de protección (no eliminar/sobrescribir, identificar por UUID, conservar todo, no perderlas en importaciones) están en `AGENTS.md` y se aplican al trabajar sobre rutinas, importación, backup y borrado.
+Son **plantillas originales de AppGym**. `seededRoutineIdentifiers` solo sirve para reconocerlas al sembrar y en migraciones: **no** les da trato especial en la interfaz ni en la restauración. Su descubrimiento e incorporación mediante un easter egg se implementará en una fase futura; no forman parte de esta fase.
+
+La restauración normal restaura **exactamente las rutinas contenidas en el backup**. No inserta automáticamente estas cinco si no aparecen en el archivo, no las conserva por encima de lo que declara la copia y no añade excepciones especiales en `BackupManager`. Las rutinas del usuario se restauran conforme al contenido del backup; las definiciones originales permanecen en el catálogo interno.
 
 ### 5.6 Reglas transversales
 
@@ -252,6 +254,22 @@ Rutinas sembradas con UUID estables:
 - Las banderas de migración viven en `UserDefaults` y solo se marcan cuando el guardado se ha confirmado.
 - Todo cambio de datos debe ser atómico: guardar o `rollback`.
 - Los `@Query` no exponen errores de lectura; cuando el fallo importa se usa `ModelContext.fetch` (por ejemplo `MuscleProvenanceStore.snapshot`).
+
+### 5.7 Coordinación de fotografías, copias y restauración
+
+`PhysicalProgressOperationCoordinator.shared` es un acceso exclusivo **global del proceso** (un lease opaco, no un `isBusy` de pantalla). Protege el intervalo completo de las operaciones que pueden leer o modificar conjuntamente metadatos y archivos:
+
+- `PhysicalProgressService`: crear registros con o sin fotos, añadir, sustituir o borrar fotos, borrar un registro y cambiar nota o medidas.
+- `PhysicalProgressPhotoStorageService`: escritura, eliminación y sus variantes asíncronas directas.
+- `BackupManager`: exportación normal y con Evolución Física, copia automática (`saveSafetyCopy`), preparación de archivos y restauración completa.
+
+Las operaciones síncronas usan `tryAcquire` y fallan de inmediato con `operationInProgress` si el acceso está ocupado o hay solicitudes esperando; las asíncronas usan `acquire`, que devuelve el lease directamente si está libre y, si no, suspende la tarea en una cola FIFO de continuaciones hasta que el propietario lo libere o la tarea se cancele. No hay sondeo con `Task.yield`. La entrega y la cancelación se deciden bajo el mismo lock, y la continuación se reanuda fuera de él. `defer` libera el lease en éxito, error y cancelación. No se anida la adquisición: las funciones internas que ya tienen el lease usan `saveUncoordinated`/`removeIfPresentUncoordinated` y los métodos privados de backup. Esas variantes internas no deben llamarse desde una ruta nueva sin coordinación.
+
+La copia automática mantiene el lease mientras obtiene los registros, lee todos los bytes, valida, serializa, escribe y vuelve a verificar el JSON v3. La restauración lo mantiene desde la copia automática hasta la preparación, el guardado y la limpieza posterior. El coordinador no transporta `ModelContext` ni entidades entre actores.
+
+La suite declarada de 02.4.3 es 1.014 pruebas (180 de Evolución Física); el workflow conserva `EXPECTED_TESTS = 834` hasta autorización expresa.
+
+Las pruebas de concurrencia esperan señales internas de encolado o concesión. No usan `sleep` ni `Task.yield` como sincronización; esos observadores son instrumentación interna y no forman parte de la API de producción.
 
 ---
 
@@ -429,12 +447,12 @@ Ambos publican `currentBPM` y se inyectan en el ViewModel del entrenamiento y en
 
 ### 11.1 Copia de seguridad completa (`BackupManager`)
 
-- Un único JSON con `version` (**actual: 2**), `exportDate`, `routines`, `sessions`, `settings`, `assistedWeeks` y `folders` (los dos últimos opcionales).
+- Un único JSON con `version` (**actual: 3**), `exportDate`, `routines`, `sessions`, `settings`, `assistedWeeks`, `folders` y `physicalProgress` (los tres últimos opcionales).
 - `AppBackupData.isStructurallyValid` rechaza volúmenes absurdos y fechas invertidas.
 - La exportación devuelve un informe de incidencias (`BackupValidationReport`, códigos estables como `duplicateRoutineID`, `duplicateSessionID`, `duplicateSetID`, `missingRoutineName`, `invalidRest`…). Solo los avisos (`warning`) permiten continuar; `incompatible`, `corrupt` y `conflict` bloquean.
-- **Antes de importar** se escribe una copia automática de los datos actuales (`PreImportBackup`, sección «Copias automáticas» de Ajustes). Si esa copia falla, la importación se cancela.
+- **Antes de importar** se escribe una copia automática **completa** de los datos actuales (`PreImportBackup`, sección «Copias automáticas» de Ajustes): incluye siempre Evolución Física y todas sus fotografías, se escribe de forma atómica, se vuelve a leer y se valida, y solo entonces se permite la restauración. Si falla, la importación se cancela sin tocar los datos.
 - La restauración es atómica: valida, sustituye y hace rollback si algo falla.
-- La versión 2 permite que la sesión declare su rutina (`WorkoutSessionBackupDTO.routineID`); los archivos v1 se siguen leyendo y conservan la atribución estructural.
+- La versión 3 añade la sección opcional `physicalProgress` con bytes, tamaño y SHA-256 de cada fotografía. Las copias v1/v2 se siguen leyendo; una copia sin sección física no toca los registros físicos actuales. La versión 2 permite que la sesión declare su rutina (`WorkoutSessionBackupDTO.routineID`); los archivos v1 conservan la atribución estructural.
 - Las copias previas a fusiones de ejercicios son **otro** formato, versionado por su cuenta (ver `ExerciseDuplicateService` y `AppGymTests/RoutineExerciseReferenceMergeTests.swift`).
 
 ### 11.2 Compartir rutina (`.appgymroutine`)
@@ -591,7 +609,7 @@ Restricciones:
 - No cambies el esquema salvo que sea imprescindible; si lo es, entidad nueva
   + AppSchemaVN + etapa ligera (nunca propiedades en modelos existentes).
 - Usa PersistenceService.save/saveOrRollback y propaga los errores de lectura.
-- No borres historial, no borres las 5 rutinas personales (UUID 6F0E1A10-...).
+- No borres historial. La restauración normal restaura exactamente las rutinas del backup; las cinco plantillas originales (UUID 6F0E1A10-...) no se insertan automáticamente si no están en el archivo.
 - No refactorices fuera del alcance ni añadas ajustes/menús no pedidos.
 - Indica archivo exacto y entrega código completo y compilable.
 - Si hay que añadir tests, dilo con el recuento resultante.

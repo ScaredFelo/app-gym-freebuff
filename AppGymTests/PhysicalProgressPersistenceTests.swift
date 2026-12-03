@@ -949,6 +949,756 @@ final class PhysicalProgressPersistenceTests: XCTestCase {
         XCTAssertEqual(audit.orphanedFileNames, [orphanName])
     }
 
+    // MARK: - H. Gestión completa de registros y fotografías (02.2)
+
+    // MARK: Sustitución de una fotografía
+
+    func testReplacingAPhotoKeepsItsIdentityCategoryEntryAndDate() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 10)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            notes: "Nota del día",
+            now: now,
+            in: context
+        )
+        let addedAt: Date = Date(timeIntervalSince1970: 1_700_000_000)
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .lateral,
+            to: entry,
+            storage: storage,
+            addedAt: addedAt,
+            in: context
+        )
+        let photoID: UUID = photo.id
+        let previousName: String = photo.fileName
+
+        let replacement: PhysicalProgressPhotoReplacement = try PhysicalProgressService.replacePhoto(
+            photo,
+            data: payload(9),
+            storage: storage,
+            now: now,
+            in: context
+        )
+
+        XCTAssertEqual(replacement.photoID, photoID)
+        XCTAssertEqual(replacement.previousFileName, previousName)
+        XCTAssertNotEqual(replacement.newFileName, previousName)
+        XCTAssertTrue(replacement.previousFileIsGone)
+        XCTAssertFalse(replacement.previousFileRetainedBecauseReferenced)
+        XCTAssertNil(replacement.previousFileCleanupFailure)
+        XCTAssertFalse(replacement.hasOrphanedFile)
+
+        // Identidad, categoría, fecha de incorporación y registro intactos.
+        XCTAssertEqual(photo.id, photoID)
+        XCTAssertEqual(photo.category, .lateral)
+        XCTAssertEqual(photo.categoryRaw, "lateral")
+        XCTAssertEqual(photo.addedAt, addedAt)
+        XCTAssertEqual(photo.entry?.id, entry.id)
+        XCTAssertEqual(photo.fileName, replacement.newFileName)
+        XCTAssertEqual(entry.day, day)
+        XCTAssertEqual(entry.notes, "Nota del día")
+
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 1)
+        XCTAssertEqual(try storage.storedFileNames(), [replacement.newFileName])
+        XCTAssertEqual(try storage.loadData(fileName: replacement.newFileName), payload(9))
+        XCTAssertFalse(storage.fileExists(fileName: previousName))
+    }
+
+    func testReplacingAPhotoWritesTheNewFileBeforeTouchingThePreviousOne() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 11)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let previousName: String = photo.fileName
+
+        var previousExistedDuringSave: Bool = false
+        var newExistedDuringSave: Bool = false
+        var savedName: String? = nil
+
+        let replacement: PhysicalProgressPhotoReplacement = try PhysicalProgressService.replacePhoto(
+            photo,
+            data: payload(7),
+            storage: storage,
+            now: now,
+            in: context,
+            save: { (context: ModelContext, operation: String) -> Bool in
+                previousExistedDuringSave = storage.fileExists(fileName: previousName)
+                newExistedDuringSave = storage.fileExists(fileName: photo.fileName)
+                savedName = photo.fileName
+                return PersistenceService.saveOrRollback(context, operation: operation)
+            }
+        )
+
+        // Al guardar, las dos imágenes existen y la entidad ya apunta a la nueva.
+        XCTAssertTrue(previousExistedDuringSave)
+        XCTAssertTrue(newExistedDuringSave)
+        XCTAssertEqual(savedName, replacement.newFileName)
+
+        // El archivo anterior solo desaparece después del guardado confirmado.
+        XCTAssertFalse(storage.fileExists(fileName: previousName))
+        XCTAssertTrue(storage.fileExists(fileName: replacement.newFileName))
+    }
+
+    func testReplacingAPhotoKeepsThePreviousFileWhenTheNewWriteFails() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 12)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(2),
+            category: .back,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let previousName: String = photo.fileName
+
+        // Una raíz que es un archivo: el servicio no puede preparar el directorio.
+        let brokenPath: URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhysicalProgressBrokenRoot-\(UUID().uuidString)", isDirectory: false)
+        try Data([0x00]).write(to: brokenPath)
+        defer { try? FileManager.default.removeItem(at: brokenPath) }
+        let brokenStorage: PhysicalProgressPhotoStorageService = PhysicalProgressPhotoStorageService(
+            rootDirectory: brokenPath
+        )
+
+        XCTAssertThrowsError(
+            try PhysicalProgressService.replacePhoto(
+                photo,
+                data: payload(9),
+                storage: brokenStorage,
+                now: now,
+                in: context
+            )
+        ) { (error: Error) in
+            guard let storageError = error as? PhysicalProgressPhotoStorageError,
+                  case .directoryCreationFailed = storageError else {
+                return XCTFail("Se esperaba un fallo al preparar el directorio, no \(error).")
+            }
+        }
+
+        XCTAssertEqual(photo.fileName, previousName)
+        XCTAssertEqual(photo.category, .back)
+        XCTAssertTrue(storage.fileExists(fileName: previousName))
+        XCTAssertEqual(try storage.loadData(fileName: previousName), payload(2))
+        XCTAssertEqual(try storage.storedFileNames(), [previousName])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 1)
+        XCTAssertFalse(context.hasChanges)
+    }
+
+    func testReplacingAPhotoRestoresThePreviousFileWhenSavingFails() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 13)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(3),
+            category: .lateral,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let photoID: UUID = photo.id
+        let previousName: String = photo.fileName
+
+        XCTAssertThrowsError(
+            try PhysicalProgressService.replacePhoto(
+                photo,
+                data: payload(8),
+                storage: storage,
+                now: now,
+                in: context,
+                save: failingSave
+            )
+        ) { (error: Error) in
+            XCTAssertEqual(error as? PhysicalProgressError, .saveFailed)
+        }
+
+        // La fotografía anterior y su archivo siguen exactamente igual.
+        XCTAssertEqual(try storage.storedFileNames(), [previousName])
+        XCTAssertTrue(storage.fileExists(fileName: previousName))
+        XCTAssertEqual(try storage.loadData(fileName: previousName), payload(3))
+
+        let reopened: ModelContext = ModelContext(container)
+        let stored: PhysicalProgressPhoto = try XCTUnwrap(
+            try reopened.fetch(FetchDescriptor<PhysicalProgressPhoto>()).first
+        )
+        XCTAssertEqual(stored.id, photoID)
+        XCTAssertEqual(stored.fileName, previousName)
+        XCTAssertEqual(try reopened.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 1)
+        XCTAssertFalse(context.hasChanges)
+    }
+
+    func testReplacingAPhotoLeavesOtherPhotosUntouched() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 14)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let first: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let second: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(2),
+            category: .back,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let secondID: UUID = second.id
+        let secondName: String = second.fileName
+
+        _ = try PhysicalProgressService.replacePhoto(
+            first,
+            data: payload(9),
+            storage: storage,
+            now: now,
+            in: context
+        )
+
+        XCTAssertEqual(second.id, secondID)
+        XCTAssertEqual(second.category, .back)
+        XCTAssertEqual(second.fileName, secondName)
+        XCTAssertEqual(try storage.loadData(fileName: secondName), payload(2))
+        XCTAssertEqual(try storage.storedFileNames().count, 2)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 2)
+        XCTAssertEqual(entry.photos.count, 2)
+    }
+
+    func testReplacingAPhotoReportsAnOldFileThatCannotBeRemoved() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 15)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(4),
+            category: .free,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let previousName: String = photo.fileName
+
+        let replacement: PhysicalProgressPhotoReplacement = try PhysicalProgressService.replacePhoto(
+            photo,
+            data: payload(9),
+            storage: storage,
+            now: now,
+            in: context,
+            removeFile: { (_: PhysicalProgressPhotoStorageService, _: String) throws -> Bool in
+                throw NSError(
+                    domain: "PhysicalProgressPersistenceTests",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Limpieza simulada"]
+                )
+            }
+        )
+
+        // La sustitución queda guardada; solo falla la limpieza del anterior.
+        XCTAssertEqual(photo.fileName, replacement.newFileName)
+        XCTAssertFalse(replacement.previousFileIsGone)
+        XCTAssertFalse(replacement.previousFileRetainedBecauseReferenced)
+        XCTAssertNotNil(replacement.previousFileCleanupFailure)
+        XCTAssertTrue(replacement.hasOrphanedFile)
+        XCTAssertTrue(storage.fileExists(fileName: previousName))
+        XCTAssertTrue(storage.fileExists(fileName: replacement.newFileName))
+        XCTAssertEqual(try storage.loadData(fileName: replacement.newFileName), payload(9))
+    }
+
+    func testReplacingAPhotoKeepsAFileSharedWithAnotherPhoto() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 16)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(5),
+            category: .frontal,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let sharedName: String = photo.fileName
+
+        // Fila manipulada que comparte el archivo: no se puede borrar.
+        context.insert(
+            PhysicalProgressPhoto(
+                entry: entry,
+                category: .free,
+                fileName: sharedName,
+                addedAt: now
+            )
+        )
+        try context.save()
+
+        let replacement: PhysicalProgressPhotoReplacement = try PhysicalProgressService.replacePhoto(
+            photo,
+            data: payload(9),
+            storage: storage,
+            now: now,
+            in: context
+        )
+
+        XCTAssertFalse(replacement.previousFileIsGone)
+        XCTAssertTrue(replacement.previousFileRetainedBecauseReferenced)
+        XCTAssertNil(replacement.previousFileCleanupFailure)
+        XCTAssertFalse(replacement.hasOrphanedFile)
+        XCTAssertTrue(storage.fileExists(fileName: sharedName))
+        XCTAssertEqual(try storage.storedFileNames().count, 2)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 2)
+    }
+
+    // MARK: Eliminación individual (contenido conservado)
+
+    func testRemovingAPhotoKeepsMeasurementsNotesAndTheEntry() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 9)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            notes: "Nota que sigue",
+            measurements: PhysicalProgressMeasurements(weightKg: 80.0, waistCm: 83.5),
+            now: now,
+            in: context
+        )
+        let entryID: UUID = entry.id
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let photoID: UUID = photo.id
+
+        let removal: PhysicalProgressPhotoRemoval = try PhysicalProgressService.removePhoto(
+            photo,
+            in: context,
+            storage: storage
+        )
+
+        XCTAssertEqual(removal.photoID, photoID)
+        XCTAssertTrue(removal.fileIsGone)
+        XCTAssertTrue(try storage.storedFileNames().isEmpty)
+
+        let stored: PhysicalProgressEntry = try reopenedEntry()
+        XCTAssertEqual(stored.id, entryID)
+        XCTAssertEqual(stored.notes, "Nota que sigue")
+        XCTAssertEqual(stored.weightKg, 80.0)
+        XCTAssertEqual(stored.waistCm, 83.5)
+        XCTAssertEqual(stored.photos.count, 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 0)
+    }
+
+    // MARK: Borrado completo de un registro
+
+    func testDeletingAnEntryRemovesItsPhotosMeasurementsNotesAndFiles() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 10)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            notes: "Se elimina",
+            measurements: PhysicalProgressMeasurements(weightKg: 80.0, waistCm: 82.0),
+            now: now,
+            in: context
+        )
+        let entryID: UUID = entry.id
+        let first: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let second: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(2),
+            category: .back,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let names: Set<String> = Set([first.fileName, second.fileName])
+
+        let result: PhysicalProgressEntryDeletion = try PhysicalProgressService.deleteEntry(
+            entry,
+            storage: storage,
+            in: context
+        )
+
+        XCTAssertEqual(result.entryID, entryID)
+        XCTAssertEqual(result.dayKey, day.key)
+        XCTAssertEqual(result.photoIDs.count, 2)
+        XCTAssertEqual(Set(result.fileNames), names)
+        XCTAssertEqual(Set(result.removedFileNames), names)
+        XCTAssertTrue(result.retainedFileNames.isEmpty)
+        XCTAssertTrue(result.orphanedFileNames.isEmpty)
+        XCTAssertFalse(result.hasOrphanedFiles)
+        XCTAssertTrue(try storage.storedFileNames().isEmpty)
+
+        let reopened: ModelContext = ModelContext(container)
+        XCTAssertNil(try PhysicalProgressService.entry(for: day, in: reopened))
+        XCTAssertEqual(try reopened.fetchCount(FetchDescriptor<PhysicalProgressEntry>()), 0)
+        XCTAssertEqual(try reopened.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 0)
+    }
+
+    func testDeletingAnEntryWithoutPhotosNeedsNoStorageAndKeepsOtherDays() throws {
+        let firstDay: PhysicalProgressDay = try makeDay(2020, 3, 10)
+        let secondDay: PhysicalProgressDay = try makeDay(2020, 3, 11)
+        let first: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: firstDay,
+            notes: "Primero",
+            now: try noon(on: firstDay),
+            in: context
+        )
+        let second: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: secondDay,
+            notes: "Segundo",
+            measurements: PhysicalProgressMeasurements(weightKg: 79.0),
+            now: try noon(on: secondDay),
+            in: context
+        )
+        let secondID: UUID = second.id
+
+        let result: PhysicalProgressEntryDeletion = try PhysicalProgressService.deleteEntry(
+            first,
+            storage: nil,
+            in: context
+        )
+
+        XCTAssertEqual(result.photoIDs.count, 0)
+        XCTAssertTrue(result.fileNames.isEmpty)
+        XCTAssertTrue(result.removedFileNames.isEmpty)
+        XCTAssertTrue(result.orphanedFileNames.isEmpty)
+
+        let reopened: ModelContext = ModelContext(container)
+        XCTAssertNil(try PhysicalProgressService.entry(for: firstDay, in: reopened))
+        let stored: PhysicalProgressEntry = try XCTUnwrap(
+            PhysicalProgressService.entry(for: secondDay, in: reopened)
+        )
+        XCTAssertEqual(stored.id, secondID)
+        XCTAssertEqual(stored.notes, "Segundo")
+        XCTAssertEqual(stored.weightKg, 79.0)
+    }
+
+    func testDeletingAnEntryKeepsAFileReferencedByAnotherEntry() throws {
+        let firstDay: PhysicalProgressDay = try makeDay(2020, 3, 10)
+        let secondDay: PhysicalProgressDay = try makeDay(2020, 3, 11)
+        let first: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: firstDay,
+            now: try noon(on: firstDay),
+            in: context
+        )
+        let second: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: secondDay,
+            now: try noon(on: secondDay),
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: first,
+            storage: storage,
+            in: context
+        )
+        let sharedName: String = photo.fileName
+
+        // Fila manipulada de otro registro que comparte el archivo.
+        context.insert(
+            PhysicalProgressPhoto(
+                entry: second,
+                category: .free,
+                fileName: sharedName,
+                addedAt: Date()
+            )
+        )
+        try context.save()
+
+        let result: PhysicalProgressEntryDeletion = try PhysicalProgressService.deleteEntry(
+            first,
+            storage: storage,
+            in: context
+        )
+
+        XCTAssertEqual(result.retainedFileNames, [sharedName])
+        XCTAssertTrue(result.removedFileNames.isEmpty)
+        XCTAssertTrue(result.orphanedFileNames.isEmpty)
+        XCTAssertTrue(storage.fileExists(fileName: sharedName))
+
+        let reopened: ModelContext = ModelContext(container)
+        let stored: PhysicalProgressEntry = try XCTUnwrap(
+            PhysicalProgressService.entry(for: secondDay, in: reopened)
+        )
+        XCTAssertEqual(stored.photos.count, 1)
+        XCTAssertEqual(stored.photos.first?.fileName, sharedName)
+    }
+
+    func testDeletingAnEntryRollsBackWhenSavingFails() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 12)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            notes: "Conservar",
+            now: now,
+            in: context
+        )
+        let entryID: UUID = entry.id
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(2),
+            category: .lateral,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let fileName: String = photo.fileName
+
+        XCTAssertThrowsError(
+            try PhysicalProgressService.deleteEntry(
+                entry,
+                storage: storage,
+                in: context,
+                save: failingSave
+            )
+        ) { (error: Error) in
+            XCTAssertEqual(error as? PhysicalProgressError, .saveFailed)
+        }
+
+        XCTAssertTrue(storage.fileExists(fileName: fileName))
+        XCTAssertEqual(try storage.loadData(fileName: fileName), payload(2))
+        XCTAssertFalse(context.hasChanges)
+
+        let reopened: ModelContext = ModelContext(container)
+        let stored: PhysicalProgressEntry = try XCTUnwrap(
+            PhysicalProgressService.entry(for: day, in: reopened)
+        )
+        XCTAssertEqual(stored.id, entryID)
+        XCTAssertEqual(stored.notes, "Conservar")
+        XCTAssertEqual(stored.photos.count, 1)
+        XCTAssertEqual(try reopened.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 1)
+    }
+
+    func testDeletingAnEntryReportsAFileThatCannotBeRemoved() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 13)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(3),
+            category: .back,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let fileName: String = photo.fileName
+
+        let result: PhysicalProgressEntryDeletion = try PhysicalProgressService.deleteEntry(
+            entry,
+            storage: storage,
+            in: context,
+            removeFile: { (_: PhysicalProgressPhotoStorageService, _: String) throws -> Bool in
+                throw NSError(
+                    domain: "PhysicalProgressPersistenceTests",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Limpieza simulada"]
+                )
+            }
+        )
+
+        // La baja de los metadatos ya está guardada; el archivo queda declarado.
+        XCTAssertEqual(result.orphanedFileNames, [fileName])
+        XCTAssertTrue(result.hasOrphanedFiles)
+        XCTAssertTrue(result.removedFileNames.isEmpty)
+        XCTAssertTrue(storage.fileExists(fileName: fileName))
+
+        let reopened: ModelContext = ModelContext(container)
+        XCTAssertNil(try PhysicalProgressService.entry(for: day, in: reopened))
+        XCTAssertEqual(try reopened.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 0)
+    }
+
+    func testDeletingAnEntryDoesNotTouchOtherEntriesFiles() throws {
+        let firstDay: PhysicalProgressDay = try makeDay(2020, 3, 10)
+        let secondDay: PhysicalProgressDay = try makeDay(2020, 3, 11)
+        let first: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: firstDay,
+            now: try noon(on: firstDay),
+            in: context
+        )
+        let second: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: secondDay,
+            now: try noon(on: secondDay),
+            in: context
+        )
+        let firstPhoto: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: first,
+            storage: storage,
+            in: context
+        )
+        let secondPhoto: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(2),
+            category: .lateral,
+            to: second,
+            storage: storage,
+            in: context
+        )
+        let firstFileName: String = firstPhoto.fileName
+        let secondID: UUID = secondPhoto.id
+        let secondFileName: String = secondPhoto.fileName
+
+        _ = try PhysicalProgressService.deleteEntry(first, storage: storage, in: context)
+
+        XCTAssertFalse(storage.fileExists(fileName: firstFileName))
+        XCTAssertTrue(storage.fileExists(fileName: secondFileName))
+        XCTAssertEqual(try storage.loadData(fileName: secondFileName), payload(2))
+
+        let reopened: ModelContext = ModelContext(container)
+        let stored: PhysicalProgressEntry = try XCTUnwrap(
+            PhysicalProgressService.entry(for: secondDay, in: reopened)
+        )
+        XCTAssertEqual(stored.photos.count, 1)
+        XCTAssertEqual(stored.photos.first?.id, secondID)
+        XCTAssertEqual(stored.photos.first?.fileName, secondFileName)
+    }
+
+    func testDeletingAnEntryWithPhotosWithoutStorageKeepsEverything() throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 3, 14)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let entryID: UUID = entry.id
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(4),
+            category: .free,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let fileName: String = photo.fileName
+
+        XCTAssertThrowsError(
+            try PhysicalProgressService.deleteEntry(entry, storage: nil, in: context)
+        ) { (error: Error) in
+            XCTAssertEqual(error as? PhysicalProgressError, .photoStorageUnavailable)
+        }
+
+        XCTAssertTrue(storage.fileExists(fileName: fileName))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressEntry>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 1)
+        XCTAssertFalse(context.hasChanges)
+
+        let reopened: ModelContext = ModelContext(container)
+        let stored: PhysicalProgressEntry = try XCTUnwrap(
+            PhysicalProgressService.entry(for: day, in: reopened)
+        )
+        XCTAssertEqual(stored.id, entryID)
+        XCTAssertEqual(stored.photos.count, 1)
+    }
+
+    // MARK: Borrado de medidas
+
+    func testClearingOneMeasurementKeepsPhotosNotesAndTheOtherMeasurements() throws {
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: try makeDay(),
+            notes: "Nota intacta",
+            measurements: PhysicalProgressMeasurements(weightKg: 80.5, waistCm: 84.0),
+            in: context
+        )
+        _ = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+
+        var cleared: PhysicalProgressMeasurements = entry.measurements
+        cleared.weightKg = nil
+        try PhysicalProgressService.setMeasurements(cleared, on: entry, in: context)
+
+        let stored: PhysicalProgressEntry = try reopenedEntry()
+        XCTAssertNil(stored.weightKg)
+        XCTAssertEqual(stored.waistCm, 84.0)
+        XCTAssertEqual(stored.notes, "Nota intacta")
+        XCTAssertEqual(stored.photos.count, 1)
+        XCTAssertEqual(try storage.storedFileNames().count, 1)
+    }
+
+    func testClearingAllMeasurementsKeepsPhotosAndUpdatesTheCalendarIndicator() throws {
+        let day: PhysicalProgressDay = try makeDay()
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            notes: "Nota",
+            measurements: PhysicalProgressMeasurements(weightKg: 81.0, chestCm: 100.0),
+            in: context
+        )
+        _ = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .lateral,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+
+        let month: PhysicalProgressMonth = PhysicalProgressMonth(containing: day)
+        let before: PhysicalProgressDayIndicator = try XCTUnwrap(
+            PhysicalProgressCalendarBuilder.indicators(for: month, entries: [entry])[day.key]
+        )
+        XCTAssertTrue(before.hasPhotos)
+        XCTAssertTrue(before.hasMeasurements)
+        XCTAssertTrue(before.hasNote)
+
+        try PhysicalProgressService.setMeasurements(.empty, on: entry, in: context)
+
+        let after: PhysicalProgressDayIndicator = try XCTUnwrap(
+            PhysicalProgressCalendarBuilder.indicators(for: month, entries: [entry])[day.key]
+        )
+        XCTAssertTrue(after.hasPhotos)
+        XCTAssertFalse(after.hasMeasurements)
+        XCTAssertTrue(after.hasNote)
+
+        let stored: PhysicalProgressEntry = try reopenedEntry()
+        XCTAssertTrue(stored.measurements.isEmpty)
+        XCTAssertNil(stored.weightKg)
+        XCTAssertNotEqual(stored.weightKg, 0.0)
+        XCTAssertEqual(stored.notes, "Nota")
+        XCTAssertEqual(stored.photos.count, 1)
+        XCTAssertEqual(try storage.storedFileNames().count, 1)
+    }
+
     // MARK: - G. Esquema V9 y migración
 
     func testSchemaV9AddsOnlyThePhysicalProgressEntities() {

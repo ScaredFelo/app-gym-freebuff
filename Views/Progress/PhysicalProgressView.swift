@@ -349,7 +349,25 @@ struct PhysicalProgressGalleryViewer: View {
     let storage: PhysicalProgressPhotoStorageService?
     let onChanged: () -> Void
 
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
     @State private var showsEntry: Bool = false
+    @State private var isReplacing: Bool = false
+    @State private var showDeletePhotoConfirmation: Bool = false
+    @State private var currentFileName: String
+    @State private var notice: PhysicalProgressNotice?
+    @State private var operationState: PhysicalProgressOperationState = PhysicalProgressOperationState()
+
+    init(
+        item: PhysicalProgressGalleryItem,
+        storage: PhysicalProgressPhotoStorageService?,
+        onChanged: @escaping () -> Void
+    ) {
+        self.item = item
+        self.storage = storage
+        self.onChanged = onChanged
+        _currentFileName = State(initialValue: item.fileName)
+    }
 
     var body: some View {
         Group {
@@ -358,20 +376,179 @@ struct PhysicalProgressGalleryViewer: View {
                     day: item.day,
                     entry: item.entry,
                     storage: storage,
-                    onChanged: onChanged
+                    onChanged: onChanged,
+                    onRequestClose: {
+                        // Al volver del registro, la fotografía puede haberse
+                        // sustituido o eliminado dentro del detalle. Se
+                        // refresca el nombre real antes de mostrar el visor.
+                        if item.photo.isDeleted {
+                            onChanged()
+                            dismiss()
+                            return
+                        }
+                        currentFileName = item.photo.fileName
+                        showsEntry = false
+                    }
                 )
             } else {
                 PhysicalProgressPhotoViewer(
-                    fileName: item.fileName,
+                    fileName: currentFileName,
                     storage: storage,
                     title: item.category?.title ?? "SIN CATEGORÍA",
                     subtitle: "\(PhysicalProgressDisplay.shortDate(item.day)) // REGISTRO DIARIO",
                     onOpenEntry: {
+                        guard PhysicalProgressGalleryNavigation.isEntryAvailable(for: item) else {
+                            notice = PhysicalProgressNotice(
+                                title: "Registro no disponible",
+                                message: "El registro diario de esta fotografía ya no existe. La galería se actualizará."
+                            )
+                            onChanged()
+                            return
+                        }
                         showsEntry = true
+                    },
+                    onReplace: {
+                        isReplacing = true
+                    },
+                    onDelete: {
+                        showDeletePhotoConfirmation = true
                     }
                 )
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $isReplacing) {
+            PhysicalProgressReplacePhotoSheet(category: item.category) { (data: Data, fileExtension: String) in
+                replace(data: data, fileExtension: fileExtension)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationBackground(EndfieldPalette.bgPrimary)
+        }
+        .confirmationDialog(
+            "¿Eliminar fotografía?",
+            isPresented: $showDeletePhotoConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Eliminar", role: .destructive) {
+                deletePhoto()
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("La fotografía se eliminará del registro diario. Esta acción no se puede deshacer.")
+        }
+        .alert(item: $notice) { (notice: PhysicalProgressNotice) in
+            return Alert(
+                title: Text(notice.title),
+                message: Text(notice.message),
+                dismissButton: .default(Text("Entendido"))
+            )
+        }
+    }
+
+    /// Elimina la fotografía visible con el mismo servicio de 02.2. Si es el
+    /// último contenido del día, se bloquea y se ofrece la eliminación completa
+    /// desde el detalle. Un archivo huérfano se registra, pero la fotografía ya
+    /// no se presenta como existente.
+    private func deletePhoto() {
+        guard !item.entry.isDeleted else {
+            notice = PhysicalProgressNotice(
+                title: "Registro no disponible",
+                message: "El registro diario de esta fotografía ya no existe. La galería se actualizará."
+            )
+            onChanged()
+            return
+        }
+
+        guard let storage else {
+            notice = PhysicalProgressNotice(
+                title: "Fotografías no disponibles",
+                message: PhysicalProgressEntryEditorError.storageUnavailable.localizedDescription
+            )
+            return
+        }
+
+        guard !PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(item.entry) else {
+            notice = PhysicalProgressNotice(
+                title: "No se puede dejar el registro vacío",
+                message: "Añade una nota o una medida antes de eliminar la última fotografía."
+            )
+            return
+        }
+
+        let photoID: UUID = item.photo.id
+        guard operationState.begin(.removingPhoto(photoID)) else {
+            notice = PhysicalProgressNotice(
+                title: "Operación en curso",
+                message: PhysicalProgressEntryEditorError.operationInProgress.localizedDescription
+            )
+            return
+        }
+
+        Task { @MainActor in
+            defer { operationState.finish(.removingPhoto(photoID)) }
+            do {
+                let removal: PhysicalProgressPhotoRemoval = try await PhysicalProgressService.removePhotoAsync(
+                    item.photo,
+                    in: modelContext,
+                    storage: storage
+                )
+                if removal.hasOrphanedFile {
+                    print("[Evolución Física] La fotografía \(photoID.uuidString) se eliminó, pero su archivo «\(removal.fileName)» no: \(removal.fileRemovalFailure ?? "sin detalle")")
+                }
+                onChanged()
+                dismiss()
+            } catch {
+                notice = PhysicalProgressNotice(
+                    title: "No se pudo eliminar la fotografía",
+                    message: PhysicalProgressViewModel.message(for: error)
+                )
+            }
+        }
+    }
+
+    private func replace(data: Data, fileExtension: String) {
+        guard let storage else {
+            notice = PhysicalProgressNotice(
+                title: "Fotografías no disponibles",
+                message: PhysicalProgressEntryEditorError.storageUnavailable.localizedDescription
+            )
+            return
+        }
+
+        let photoID: UUID = item.photo.id
+        guard operationState.begin(.replacingPhoto(photoID)) else {
+            notice = PhysicalProgressNotice(
+                title: "Operación en curso",
+                message: PhysicalProgressEntryEditorError.operationInProgress.localizedDescription
+            )
+            return
+        }
+
+        Task { @MainActor in
+            defer { operationState.finish(.replacingPhoto(photoID)) }
+            do {
+                let replacement: PhysicalProgressPhotoReplacement = try await PhysicalProgressService.replacePhotoAsync(
+                    item.photo,
+                    data: data,
+                    fileExtension: fileExtension,
+                    storage: storage,
+                    in: modelContext
+                )
+                currentFileName = replacement.newFileName
+                onChanged()
+
+                if replacement.hasOrphanedFile {
+                    notice = PhysicalProgressNotice(
+                        title: "Fotografía sustituida",
+                        message: "La nueva imagen ya está guardada, pero el archivo anterior «\(replacement.previousFileName)» no se pudo retirar del almacenamiento privado."
+                    )
+                }
+            } catch {
+                notice = PhysicalProgressNotice(
+                    title: "No se pudo sustituir la fotografía",
+                    message: PhysicalProgressViewModel.message(for: error)
+                )
+            }
+        }
     }
 }

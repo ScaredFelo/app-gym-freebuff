@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import ImageIO
 import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
@@ -15,6 +17,16 @@ enum BackupError: LocalizedError {
     case safetyCopyFailed
     case restoreFailed
     case validationFailed(BackupValidationReport)
+    /// No se pudieron leer los registros de Evolución Física al exportar.
+    case physicalProgressReadFailed
+    /// Una fotografía no se pudo leer o no es una imagen válida.
+    case physicalProgressPhotoReadFailed
+    /// El conjunto de fotografías supera el límite seguro del formato.
+    case physicalProgressTooLarge
+    /// La preparación de los archivos de la restauración falló.
+    case physicalProgressRestoreFailed
+    /// El almacenamiento privado de fotografías no está disponible.
+    case physicalProgressStorageUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -32,6 +44,16 @@ enum BackupError: LocalizedError {
             return "No se ha podido aplicar la importación. Tus datos actuales se han conservado."
         case .validationFailed(let report):
             return report.localizedMessage
+        case .physicalProgressReadFailed:
+            return "No se han podido leer los registros de Evolución Física, así que la copia no se ha generado. No se ha modificado ningún dato."
+        case .physicalProgressPhotoReadFailed:
+            return "No se ha podido leer una fotografía de Evolución Física o su contenido no es una imagen válida. La copia no se ha generado."
+        case .physicalProgressTooLarge:
+            return "Las fotografías de Evolución Física superan el tamaño máximo seguro de una copia. No se ha generado ningún archivo incompleto."
+        case .physicalProgressRestoreFailed:
+            return "No se han podido preparar las fotografías de la copia. No se ha modificado ningún dato."
+        case .physicalProgressStorageUnavailable:
+            return "El almacenamiento privado de fotografías no está disponible en este dispositivo."
         }
     }
 }
@@ -98,6 +120,16 @@ enum BackupIssueCode: String, Codable, Equatable {
     /// No se pudieron leer las relaciones sesión ↔ rutina al exportar: la copia
     /// se genera sin esa identidad y no se inventa ninguna rutina.
     case unreadableSessionRoutineLink
+    case duplicatePhysicalProgressEntryID
+    case duplicatePhysicalProgressDay
+    case invalidPhysicalProgressDay
+    case invalidPhysicalProgressMeasurements
+    case duplicatePhysicalProgressPhotoID
+    case invalidPhysicalProgressPhoto
+    case physicalProgressPhotosNotIncluded
+    case physicalProgressPhotoHashMismatch
+    case physicalProgressPhotoDataTooLarge
+    case physicalProgressPhotoStorageUnavailable
 }
 
 struct BackupIssue: Identifiable, Equatable {
@@ -176,6 +208,12 @@ struct BackupValidationReport: Equatable {
 struct BackupExportResult {
     let document: WorkoutBackupDocument
     let report: BackupValidationReport
+    /// Fotografías realmente incorporadas al archivo. `0` si no se incluyeron.
+    var includedPhotoCount: Int = 0
+    /// `true` cuando la copia declara la sección de Evolución Física con imágenes.
+    var includesPhysicalProgressPhotos: Bool = false
+    /// Registros diarios incluidos en la sección de Evolución Física.
+    var includedPhysicalProgressEntryCount: Int = 0
 }
 
 /// Plan de importación ya validado. No contiene cambios aplicados.
@@ -196,6 +234,20 @@ struct BackupImportPlan: Identifiable {
 struct BackupImportResult {
     let report: BackupValidationReport
     let importedRoutineIDs: [UUID]
+    /// Fotografías restauradas y verificadas.
+    var importedPhotoCount: Int = 0
+    /// Registros diarios restaurados desde la sección de Evolución Física.
+    var importedPhysicalProgressEntryCount: Int = 0
+    /// Archivos antiguos que no se pudieron retirar después de confirmar la
+    /// restauración. No rompen ninguna referencia: solo ocupan espacio.
+    var orphanedPhotoFileNames: [String] = []
+}
+
+/// Resumen de Evolución Física para decidir si hace falta preguntar por las
+/// fotografías durante la exportación.
+struct PhysicalProgressBackupSummary: Equatable {
+    let entryCount: Int
+    let photoCount: Int
 }
 
 // MARK: - DTOs de ejercicios y rutinas
@@ -384,6 +436,88 @@ struct SettingsBackupDTO: Codable {
     var hrRest: Double
 }
 
+// MARK: - DTOs de Evolución Física
+
+/// Medidas corporales serializadas. Se guardan como un objeto de diez campos
+/// opcionales para no cambiar `PhysicalProgressMeasurements` ni el esquema.
+struct PhysicalProgressMeasurementsBackupDTO: Codable, Equatable, Sendable {
+    var weightKg: Double? = nil
+    var chestCm: Double? = nil
+    var waistCm: Double? = nil
+    var hipsCm: Double? = nil
+    var leftArmCm: Double? = nil
+    var rightArmCm: Double? = nil
+    var leftThighCm: Double? = nil
+    var rightThighCm: Double? = nil
+    var leftCalfCm: Double? = nil
+    var rightCalfCm: Double? = nil
+
+    init(_ measurements: PhysicalProgressMeasurements) {
+        self.weightKg = measurements.weightKg
+        self.chestCm = measurements.chestCm
+        self.waistCm = measurements.waistCm
+        self.hipsCm = measurements.hipsCm
+        self.leftArmCm = measurements.leftArmCm
+        self.rightArmCm = measurements.rightArmCm
+        self.leftThighCm = measurements.leftThighCm
+        self.rightThighCm = measurements.rightThighCm
+        self.leftCalfCm = measurements.leftCalfCm
+        self.rightCalfCm = measurements.rightCalfCm
+    }
+
+    var measurements: PhysicalProgressMeasurements {
+        return PhysicalProgressMeasurements(
+            weightKg: weightKg,
+            chestCm: chestCm,
+            waistCm: waistCm,
+            hipsCm: hipsCm,
+            leftArmCm: leftArmCm,
+            rightArmCm: rightArmCm,
+            leftThighCm: leftThighCm,
+            rightThighCm: rightThighCm,
+            leftCalfCm: leftCalfCm,
+            rightCalfCm: rightCalfCm
+        )
+    }
+}
+
+/// Fotografía autocontenida: metadatos, relación y bytes de la imagen.
+///
+/// Los bytes viajan en el mismo JSON (Codable los codifica en Base64). No se
+/// guarda ninguna ruta absoluta: `fileName` es el nombre relativo original y en
+/// la restauración se genera un nombre nuevo y único en el directorio privado.
+struct PhysicalProgressPhotoBackupDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var categoryRaw: String
+    var fileName: String
+    var addedAt: Date
+    var byteCount: Int
+    var sha256: String
+    var data: Data
+}
+
+/// Registro diario con su identidad, medidas, notas y fotografías.
+struct PhysicalProgressEntryBackupDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var dayKey: Int
+    var createdAt: Date
+    var updatedAt: Date
+    var notes: String
+    var measurements: PhysicalProgressMeasurementsBackupDTO
+    var photos: [PhysicalProgressPhotoBackupDTO]
+}
+
+/// Sección opcional de Evolución Física.
+///
+/// `includesPhotos` distingue una copia en la que el usuario decidió excluir
+/// las imágenes de una copia que declara archivos. Si es `false`, ninguna
+/// entrada debe llevar fotografías: se restauran los días con sus medidas y
+/// notas, sin crear referencias a archivos que no están en el archivo.
+struct PhysicalProgressBackupDTO: Codable, Equatable, Sendable {
+    var includesPhotos: Bool
+    var entries: [PhysicalProgressEntryBackupDTO]
+}
+
 // MARK: - Copia completa
 
 /// Raíz del archivo JSON de copia de seguridad.
@@ -395,7 +529,10 @@ struct AppBackupData: Codable {
     ///   (`WorkoutSessionBackupDTO.routineID`). El campo es opcional, así que
     ///   las copias de la versión 1 se siguen leyendo y se restauran sin
     ///   relación explícita.
-    static let currentVersion: Int = 2
+    /// - 3: se añade `physicalProgress` de forma opcional. Las copias v1 y v2
+    ///   se siguen leyendo exactamente igual; si no traen la sección, la
+    ///   restauración conserva los registros de Evolución Física actuales.
+    static let currentVersion: Int = 3
 
     var version: Int
     var exportDate: Date
@@ -406,6 +543,10 @@ struct AppBackupData: Codable {
     /// Carpetas de la pestaña Rutinas. Opcional para compatibilidad hacia
     /// atrás: un archivo antiguo se importa con todas las rutinas sin carpeta.
     var folders: [RoutineFolderBackupDTO]? = nil
+    /// Sección opcional de Evolución Física (versión 3). Si falta, la copia es
+    /// antigua y la restauración no toca los registros de Evolución Física del
+    /// dispositivo. Si está presente, sustituye ese bloque completo.
+    var physicalProgress: PhysicalProgressBackupDTO? = nil
 
     /// Comprobaciones estructurales mínimas antes de sustituir la base de datos.
     /// Un archivo con fechas invertidas o tamaños absurdos se rechaza en lugar
@@ -423,6 +564,16 @@ struct AppBackupData: Codable {
 
         if (folders ?? []).count > 1_000 {
             return false
+        }
+
+        if let physicalProgress {
+            guard physicalProgress.entries.count <= 10_000 else { return false }
+            var photoCount: Int = 0
+            for entry in physicalProgress.entries {
+                guard entry.photos.count <= 5_000 else { return false }
+                photoCount += entry.photos.count
+            }
+            guard photoCount <= 50_000 else { return false }
         }
 
         for session in sessions {
@@ -500,16 +651,309 @@ enum BackupManager {
     /// la exportación. Un aviso no impide generar el archivo, pero evita
     /// presentarlo como una copia completamente íntegra.
     static func createBackup(context: ModelContext) throws -> BackupExportResult {
+        return try PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try createBackupUncoordinated(context: context)
+        }
+    }
+
+    private static func createBackupUncoordinated(context: ModelContext) throws -> BackupExportResult {
         let build: BackupBuild = try makeBackupData(
             context: context,
             exportDate: Date()
         )
+        return try encodeBackup(build.backup, issues: build.issues)
+    }
 
+    /// Número de registros y fotografías de Evolución Física. Se usa para
+    /// decidir si hace falta preguntar por las imágenes antes de exportar. Un
+    /// fallo de lectura se propaga: no se interpreta como «no hay fotografías».
+    static func physicalProgressSummary(context: ModelContext) throws -> PhysicalProgressBackupSummary {
+        let entries: [PhysicalProgressEntry]
         do {
-            let data: Data = try makeEncoder().encode(build.backup)
+            entries = try PhysicalProgressService.entries(in: context)
+        } catch {
+            throw BackupError.physicalProgressReadFailed
+        }
+        let photoCount: Int = entries.reduce(0) { (partial: Int, entry: PhysicalProgressEntry) -> Int in
+            return partial + entry.photos.count
+        }
+        return PhysicalProgressBackupSummary(entryCount: entries.count, photoCount: photoCount)
+    }
+
+    /// Exporta incluyendo la sección de Evolución Física. Con `includePhotos`
+    /// falso se conservan registros, medidas y notas, pero no se incluye ninguna
+    /// entidad fotográfica ni ningún byte de imagen.
+    ///
+    /// Es la variante síncrona para pruebas y llamadas que ya están fuera del
+    /// hilo principal. La interfaz usa la variante asíncrona para no leer las
+    /// imágenes en el hilo principal.
+    static func createBackupIncludingPhysicalProgress(
+        context: ModelContext,
+        includePhotos: Bool,
+        storage: PhysicalProgressPhotoStorageService? = nil
+    ) throws -> BackupExportResult {
+        return try PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try createBackupIncludingPhysicalProgressUncoordinated(
+                context: context,
+                includePhotos: includePhotos,
+                storage: storage
+            )
+        }
+    }
+
+    /// Variante interna para llamantes que ya poseen el lease (por ejemplo, la
+    /// copia automática dentro de una restauración).
+    private static func createBackupIncludingPhysicalProgressUncoordinated(
+        context: ModelContext,
+        includePhotos: Bool,
+        storage: PhysicalProgressPhotoStorageService? = nil
+    ) throws -> BackupExportResult {
+        let build: BackupBuild = try makeBackupData(
+            context: context,
+            exportDate: Date()
+        )
+        let snapshot: [PhysicalProgressEntryExportSnapshot] = try makePhysicalProgressExportSnapshot(
+            context: context,
+            includePhotos: includePhotos
+        )
+
+        guard !snapshot.isEmpty else {
+            return try encodeBackup(build.backup, issues: build.issues)
+        }
+        guard snapshot.count <= 10_000 else {
+            throw BackupError.physicalProgressTooLarge
+        }
+        if includePhotos {
+            let referenceCount: Int = snapshot.reduce(0) { (partial: Int, entry: PhysicalProgressEntryExportSnapshot) -> Int in
+                return partial + entry.photoReferences.count
+            }
+            guard referenceCount <= 50_000 else {
+                throw BackupError.physicalProgressTooLarge
+            }
+        }
+
+        var photoCount: Int = 0
+        var entryDTOs: [PhysicalProgressEntryBackupDTO] = []
+        entryDTOs.reserveCapacity(snapshot.count)
+        if includePhotos {
+            let photoStorage: PhysicalProgressPhotoStorageService?
+            if referenceCount > 0 {
+                photoStorage = try resolvePhotoStorage(storage)
+            } else {
+                photoStorage = nil
+            }
+            var totalPhotoBytes: Int = 0
+
+            for entry in snapshot {
+                var photoDTOs: [PhysicalProgressPhotoBackupDTO] = []
+                photoDTOs.reserveCapacity(entry.photoReferences.count)
+                for reference in entry.photoReferences {
+                    guard let photoStorage else {
+                        throw BackupError.physicalProgressStorageUnavailable
+                    }
+                    let data: Data
+                    do {
+                        data = try photoStorage.loadData(fileName: reference.fileName)
+                    } catch {
+                        throw BackupError.physicalProgressPhotoReadFailed
+                    }
+                    let validated: PhysicalProgressValidatedPhoto = try validatePhotoData(
+                        data,
+                        fileName: reference.fileName
+                    )
+                    totalPhotoBytes += data.count
+                    guard totalPhotoBytes <= maximumPhysicalProgressTotalPhotoBytes else {
+                        throw BackupError.physicalProgressTooLarge
+                    }
+                    photoDTOs.append(
+                        PhysicalProgressPhotoBackupDTO(
+                            id: reference.id,
+                            categoryRaw: reference.categoryRaw,
+                            fileName: reference.fileName,
+                            addedAt: reference.addedAt,
+                            byteCount: data.count,
+                            sha256: validated.sha256,
+                            data: data
+                        )
+                    )
+                    photoCount += 1
+                }
+                entryDTOs.append(entry.dto(photos: photoDTOs))
+            }
+        } else {
+            entryDTOs = snapshot.map { (entry: PhysicalProgressEntryExportSnapshot) -> PhysicalProgressEntryBackupDTO in
+                return entry.dto(photos: [])
+            }
+        }
+
+        var backup: AppBackupData = build.backup
+        backup.physicalProgress = PhysicalProgressBackupDTO(
+            includesPhotos: includePhotos,
+            entries: entryDTOs
+        )
+        var issues: [BackupIssue] = build.issues
+        if !includePhotos && !entryDTOs.isEmpty {
+            issues.append(
+                BackupIssue(
+                    category: .warning,
+                    code: .physicalProgressPhotosNotIncluded,
+                    message: "La copia incluye los registros de Evolución Física sin fotografías. Al restaurarla se conservarán las medidas y las notas, pero no las imágenes."
+                )
+            )
+        }
+        return try encodeBackup(
+            backup,
+            issues: issues,
+            includedPhotoCount: photoCount,
+            includesPhysicalProgressPhotos: includePhotos,
+            includedPhysicalProgressEntryCount: entryDTOs.count
+        )
+    }
+
+    /// Variante asíncrona para la interfaz. La instantánea de SwiftData se
+    /// construye en el actor que llama y las lecturas/decodificaciones de las
+    /// imágenes se ejecutan fuera del hilo principal. No se transfieren
+    /// entidades ni `ModelContext` entre actores.
+    @MainActor
+    static func createBackupIncludingPhysicalProgressAsync(
+        context: ModelContext,
+        includePhotos: Bool,
+        storage: PhysicalProgressPhotoStorageService? = nil
+    ) async throws -> BackupExportResult {
+        let lease: PhysicalProgressOperationCoordinator.Lease = try await PhysicalProgressOperationCoordinator.shared.acquire()
+        defer { PhysicalProgressOperationCoordinator.shared.release(lease) }
+        return try await createBackupIncludingPhysicalProgressAsyncUncoordinated(
+            context: context,
+            includePhotos: includePhotos,
+            storage: storage
+        )
+    }
+
+    /// Variante interna asíncrona para llamantes que ya poseen el lease. No
+    /// debe llamarse sin coordinación.
+    @MainActor
+    private static func createBackupIncludingPhysicalProgressAsyncUncoordinated(
+        context: ModelContext,
+        includePhotos: Bool,
+        storage: PhysicalProgressPhotoStorageService? = nil
+    ) async throws -> BackupExportResult {
+        let build: BackupBuild = try makeBackupData(
+            context: context,
+            exportDate: Date()
+        )
+        let snapshot: [PhysicalProgressEntryExportSnapshot] = try makePhysicalProgressExportSnapshot(
+            context: context,
+            includePhotos: includePhotos
+        )
+
+        guard !snapshot.isEmpty else {
+            return try encodeBackup(build.backup, issues: build.issues)
+        }
+        guard snapshot.count <= 10_000 else {
+            throw BackupError.physicalProgressTooLarge
+        }
+        if includePhotos {
+            let referenceCount: Int = snapshot.reduce(0) { (partial: Int, entry: PhysicalProgressEntryExportSnapshot) -> Int in
+                return partial + entry.photoReferences.count
+            }
+            guard referenceCount <= 50_000 else {
+                throw BackupError.physicalProgressTooLarge
+            }
+        }
+
+        var photoCount: Int = 0
+        var entryDTOs: [PhysicalProgressEntryBackupDTO] = []
+        entryDTOs.reserveCapacity(snapshot.count)
+        if includePhotos {
+            let photoStorage: PhysicalProgressPhotoStorageService?
+            if referenceCount > 0 {
+                photoStorage = try resolvePhotoStorage(storage)
+            } else {
+                photoStorage = nil
+            }
+            var totalPhotoBytes: Int = 0
+
+            for entry in snapshot {
+                var photoDTOs: [PhysicalProgressPhotoBackupDTO] = []
+                photoDTOs.reserveCapacity(entry.photoReferences.count)
+                for reference in entry.photoReferences {
+                    guard let photoStorage else {
+                        throw BackupError.physicalProgressStorageUnavailable
+                    }
+                    let data: Data
+                    do {
+                        data = try await photoStorage.loadDataAsync(fileName: reference.fileName)
+                    } catch {
+                        throw BackupError.physicalProgressPhotoReadFailed
+                    }
+                    let validated: PhysicalProgressValidatedPhoto = try await validatePhotoDataAsync(
+                        data,
+                        fileName: reference.fileName
+                    )
+                    totalPhotoBytes += data.count
+                    guard totalPhotoBytes <= maximumPhysicalProgressTotalPhotoBytes else {
+                        throw BackupError.physicalProgressTooLarge
+                    }
+                    photoDTOs.append(
+                        PhysicalProgressPhotoBackupDTO(
+                            id: reference.id,
+                            categoryRaw: reference.categoryRaw,
+                            fileName: reference.fileName,
+                            addedAt: reference.addedAt,
+                            byteCount: data.count,
+                            sha256: validated.sha256,
+                            data: data
+                        )
+                    )
+                    photoCount += 1
+                }
+                entryDTOs.append(entry.dto(photos: photoDTOs))
+            }
+        } else {
+            entryDTOs = snapshot.map { (entry: PhysicalProgressEntryExportSnapshot) -> PhysicalProgressEntryBackupDTO in
+                return entry.dto(photos: [])
+            }
+        }
+
+        var backup: AppBackupData = build.backup
+        backup.physicalProgress = PhysicalProgressBackupDTO(
+            includesPhotos: includePhotos,
+            entries: entryDTOs
+        )
+        var issues: [BackupIssue] = build.issues
+        if !includePhotos && !entryDTOs.isEmpty {
+            issues.append(
+                BackupIssue(
+                    category: .warning,
+                    code: .physicalProgressPhotosNotIncluded,
+                    message: "La copia incluye los registros de Evolución Física sin fotografías. Al restaurarla se conservarán las medidas y las notas, pero no las imágenes."
+                )
+            )
+        }
+        return try encodeBackup(
+            backup,
+            issues: issues,
+            includedPhotoCount: photoCount,
+            includesPhysicalProgressPhotos: includePhotos,
+            includedPhysicalProgressEntryCount: entryDTOs.count
+        )
+    }
+
+    private static func encodeBackup(
+        _ backup: AppBackupData,
+        issues: [BackupIssue],
+        includedPhotoCount: Int = 0,
+        includesPhysicalProgressPhotos: Bool = false,
+        includedPhysicalProgressEntryCount: Int = 0
+    ) throws -> BackupExportResult {
+        do {
+            let data: Data = try makeEncoder().encode(backup)
             return BackupExportResult(
                 document: WorkoutBackupDocument(data: data),
-                report: BackupValidationReport(issues: build.issues)
+                report: BackupValidationReport(issues: issues),
+                includedPhotoCount: includedPhotoCount,
+                includesPhysicalProgressPhotos: includesPhysicalProgressPhotos,
+                includedPhysicalProgressEntryCount: includedPhysicalProgressEntryCount
             )
         } catch {
             throw BackupError.encodingFailed
@@ -594,13 +1038,15 @@ enum BackupManager {
     static func restoreBackup(
         from url: URL,
         context: ModelContext,
-        safetyCopyDirectory overrideDirectory: URL? = nil
+        safetyCopyDirectory overrideDirectory: URL? = nil,
+        photoStorage: PhysicalProgressPhotoStorageService? = nil
     ) throws -> BackupImportResult {
         let plan: BackupImportPlan = try prepareImport(from: url, context: context)
         return try restoreBackup(
             using: plan,
             context: context,
-            safetyCopyDirectory: overrideDirectory
+            safetyCopyDirectory: overrideDirectory,
+            photoStorage: photoStorage
         )
     }
 
@@ -615,26 +1061,64 @@ enum BackupManager {
         using plan: BackupImportPlan,
         context: ModelContext,
         safetyCopyDirectory overrideDirectory: URL? = nil,
+        photoStorage: PhysicalProgressPhotoStorageService? = nil,
         deleteLinks: LinkCleaner = { (context: ModelContext) throws -> Void in
             try WorkoutSessionRoutineLinkStore.deleteAllLinks(in: context)
         }
     ) throws -> BackupImportResult {
-        guard plan.report.canImport else {
-            throw BackupError.validationFailed(plan.report)
+        return try PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            guard plan.report.canImport else {
+                throw BackupError.validationFailed(plan.report)
+            }
+
+            // Copia automática previa: incluye siempre Evolución Física y todas
+            // sus fotografías. Si no se puede completar y verificar, no se toca
+            // nada. El lease cubre también la preparación, la aplicación y la
+            // limpieza posteriores.
+            try saveSafetyCopyUncoordinated(
+                context: context,
+                directory: overrideDirectory,
+                photoStorage: photoStorage
+            )
+
+        // Fase de preparación: validar los bytes y escribir los archivos nuevos
+        // en el directorio definitivo con nombres únicos. Todavía no se ha
+        // modificado ninguna entidad ni se ha borrado ningún archivo antiguo.
+        let preparation: PhysicalProgressRestorePreparation? = try preparePhysicalProgressRestore(
+            physicalProgress: plan.backup.physicalProgress,
+            context: context,
+            storage: photoStorage
+        )
+
+        let importedRoutineIDs: [UUID]
+        do {
+            importedRoutineIDs = try applyBackup(
+                plan,
+                context: context,
+                physicalProgress: preparation,
+                deleteLinks: deleteLinks
+            )
+        } catch {
+            // El rollback de SwiftData ya se ha hecho. Los archivos que se
+            // habían preparado para esta restauración se retiran; los antiguos
+            // nunca se tocaron.
+            removePreparedPhysicalProgressFiles(preparation)
+            throw error
         }
 
-        // Copia automática previa: si no se puede guardar, no se toca nada.
-        try saveSafetyCopy(context: context, directory: overrideDirectory)
+            let orphaned: [String] = cleanupReplacedPhysicalProgressFiles(
+                preparation,
+                context: context
+            )
 
-        let importedRoutineIDs: [UUID] = try applyBackup(
-            plan,
-            context: context,
-            deleteLinks: deleteLinks
-        )
-        return BackupImportResult(
-            report: plan.report,
-            importedRoutineIDs: importedRoutineIDs
-        )
+            return BackupImportResult(
+                report: plan.report,
+                importedRoutineIDs: importedRoutineIDs,
+                importedPhotoCount: preparation?.importedPhotoCount ?? 0,
+                importedPhysicalProgressEntryCount: preparation?.entries.count ?? 0,
+                orphanedPhotoFileNames: orphaned
+            )
+        }
     }
 
     private static func readBackupData(from url: URL) throws -> Data {
@@ -643,6 +1127,20 @@ enum BackupManager {
             if hasAccess {
                 url.stopAccessingSecurityScopedResource()
             }
+        }
+
+        // Se comprueba el tamaño antes de cargar el archivo en memoria: una
+        // copia con fotografías puede ser grande y un archivo manipulado no
+        // debe agotar la memoria del dispositivo.
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = values.fileSize,
+           fileSize > maximumBackupBytes {
+            let issue: BackupIssue = BackupIssue(
+                category: .incompatible,
+                code: .tooLarge,
+                message: "El archivo supera el tamaño máximo permitido para una copia de AppGym."
+            )
+            throw BackupError.validationFailed(BackupValidationReport(issues: [issue]))
         }
 
         do {
@@ -657,6 +1155,202 @@ enum BackupManager {
     private struct BackupBuild {
         let backup: AppBackupData
         let issues: [BackupIssue]
+    }
+
+    // MARK: - Instantánea de Evolución Física
+
+    private struct PhysicalProgressPhotoExportReference {
+        let id: UUID
+        let categoryRaw: String
+        let fileName: String
+        let addedAt: Date
+    }
+
+    private struct PhysicalProgressEntryExportSnapshot {
+        let id: UUID
+        let dayKey: Int
+        let createdAt: Date
+        let updatedAt: Date
+        let notes: String
+        let measurements: PhysicalProgressMeasurementsBackupDTO
+        let photoReferences: [PhysicalProgressPhotoExportReference]
+
+        func dto(photos: [PhysicalProgressPhotoBackupDTO]) -> PhysicalProgressEntryBackupDTO {
+            return PhysicalProgressEntryBackupDTO(
+                id: id,
+                dayKey: dayKey,
+                createdAt: createdAt,
+                updatedAt: updatedAt,
+                notes: notes,
+                measurements: measurements,
+                photos: photos
+            )
+        }
+    }
+
+    private struct PhysicalProgressValidatedPhoto: Sendable {
+        let sha256: String
+    }
+
+    /// Comprueba que los bytes contienen una imagen que ImageIO puede abrir y
+    /// decodificar en miniatura. No se fía de la extensión del archivo.
+    private enum PhysicalProgressPhotoDataValidator {
+        static func isDecodableImage(_ data: Data) -> Bool {
+            guard !data.isEmpty,
+                  let source: CGImageSource = CGImageSourceCreateWithData(data as CFData, nil),
+                  CGImageSourceGetCount(source) > 0 else {
+                return false
+            }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 64
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) != nil
+        }
+    }
+
+    /// Construye una instantánea de valores de SwiftData. No se transfiere
+    /// ninguna entidad ni contexto: la lectura se hace aquí y la vista solo
+    /// recibe UUID, fechas, textos y números.
+    private static func makePhysicalProgressExportSnapshot(
+        context: ModelContext,
+        includePhotos: Bool
+    ) throws -> [PhysicalProgressEntryExportSnapshot] {
+        let entries: [PhysicalProgressEntry]
+        do {
+            entries = try PhysicalProgressService.entries(in: context)
+        } catch {
+            throw BackupError.physicalProgressReadFailed
+        }
+
+        var entryIDs: Set<UUID> = []
+        var dayKeys: Set<Int> = []
+        var photoIDs: Set<UUID> = []
+        var snapshots: [PhysicalProgressEntryExportSnapshot] = []
+        snapshots.reserveCapacity(entries.count)
+
+        for entry in entries {
+            guard entry.day != nil,
+                  entryIDs.insert(entry.id).inserted,
+                  dayKeys.insert(entry.dayKey).inserted,
+                  isValidMeasurements(entry.measurements) else {
+                throw BackupError.physicalProgressReadFailed
+            }
+
+            var references: [PhysicalProgressPhotoExportReference] = []
+            if includePhotos {
+                for photo in entry.sortedPhotos {
+                    guard photoIDs.insert(photo.id).inserted,
+                          !photo.categoryRaw.isEmpty,
+                          isSafePhotoFileName(photo.fileName) else {
+                        throw BackupError.physicalProgressReadFailed
+                    }
+                    references.append(
+                        PhysicalProgressPhotoExportReference(
+                            id: photo.id,
+                            categoryRaw: photo.categoryRaw,
+                            fileName: photo.fileName,
+                            addedAt: photo.addedAt
+                        )
+                    )
+                }
+            }
+
+            snapshots.append(
+                PhysicalProgressEntryExportSnapshot(
+                    id: entry.id,
+                    dayKey: entry.dayKey,
+                    createdAt: entry.createdAt,
+                    updatedAt: entry.updatedAt,
+                    notes: entry.notes,
+                    measurements: PhysicalProgressMeasurementsBackupDTO(entry.measurements),
+                    photoReferences: references
+                )
+            )
+        }
+        return snapshots
+    }
+
+    private static func isValidMeasurements(_ measurements: PhysicalProgressMeasurements) -> Bool {
+        let values: [Double?] = [
+            measurements.weightKg,
+            measurements.chestCm,
+            measurements.waistCm,
+            measurements.hipsCm,
+            measurements.leftArmCm,
+            measurements.rightArmCm,
+            measurements.leftThighCm,
+            measurements.rightThighCm,
+            measurements.leftCalfCm,
+            measurements.rightCalfCm
+        ]
+        return values.allSatisfy { (value: Double?) -> Bool in
+            guard let value else { return true }
+            return value.isFinite && value >= 0.0
+        }
+    }
+
+    /// Nombre relativo simple y con extensión de imagen admitida. No se usa para
+    /// escribir en disco, pero se rechaza cualquier ruta peligrosa que venga en
+    /// la copia.
+    private static func isSafePhotoFileName(_ fileName: String) -> Bool {
+        let trimmed: String = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == fileName,
+              !trimmed.hasPrefix("."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+              URL(fileURLWithPath: trimmed).lastPathComponent == trimmed else {
+            return false
+        }
+        let fileExtension: String = (trimmed as NSString).pathExtension.lowercased()
+        return ["jpg", "jpeg", "png", "heic"].contains(fileExtension)
+    }
+
+    private static func validatePhotoData(
+        _ data: Data,
+        fileName: String
+    ) throws -> PhysicalProgressValidatedPhoto {
+        guard !data.isEmpty,
+              data.count <= maximumPhysicalProgressPhotoBytes,
+              isSafePhotoFileName(fileName),
+              PhysicalProgressPhotoDataValidator.isDecodableImage(data) else {
+            throw BackupError.physicalProgressPhotoReadFailed
+        }
+        return PhysicalProgressValidatedPhoto(sha256: sha256Hex(data))
+    }
+
+    private static func validatePhotoDataAsync(
+        _ data: Data,
+        fileName: String
+    ) async throws -> PhysicalProgressValidatedPhoto {
+        return try await Task.detached(priority: .userInitiated) {
+            return try BackupManager.validatePhotoData(data, fileName: fileName)
+        }.value
+    }
+
+    private static func resolvePhotoStorage(
+        _ storage: PhysicalProgressPhotoStorageService?
+    ) throws -> PhysicalProgressPhotoStorageService {
+        if let storage {
+            return storage
+        }
+        do {
+            return try PhysicalProgressPhotoStorageService()
+        } catch {
+            throw BackupError.physicalProgressStorageUnavailable
+        }
+    }
+
+    /// Hash SHA-256 en hexadecimal minúsculas. Se guarda en cada fotografía y
+    /// se vuelve a calcular antes de restaurar.
+    static func sha256Hex(_ data: Data) -> String {
+        return SHA256.hash(data: data)
+            .map { (byte: UInt8) -> String in String(format: "%02x", byte) }
+            .joined()
     }
 
     private static func makeBackupData(
@@ -1611,7 +2305,172 @@ enum BackupManager {
             )
         }
 
+        issues.append(contentsOf: validatePhysicalProgress(backup.physicalProgress))
         return BackupValidationReport(issues: issues)
+    }
+
+    /// Valida la sección opcional de Evolución Física sin tocar SwiftData ni el
+    /// almacenamiento. Los datos de imagen se comprueban con su hash, su tamaño
+    /// y una decodificación real en miniatura.
+    private static func validatePhysicalProgress(
+        _ physicalProgress: PhysicalProgressBackupDTO?
+    ) -> [BackupIssue] {
+        guard let physicalProgress else { return [] }
+
+        var issues: [BackupIssue] = []
+
+        func add(_ category: BackupIssueCategory, _ code: BackupIssueCode, _ message: String) {
+            issues.append(BackupIssue(category: category, code: code, message: message))
+        }
+
+        guard physicalProgress.entries.count <= 10_000 else {
+            add(
+                .incompatible,
+                .invalidPhysicalProgressPhoto,
+                "La copia contiene más registros de Evolución Física de los que AppGym puede restaurar de forma segura."
+            )
+            return issues
+        }
+
+        var entryIDs: Set<UUID> = []
+        var dayKeys: Set<Int> = []
+        var photoIDs: Set<UUID> = []
+        var totalPhotoBytes: Int = 0
+        var totalPhotos: Int = 0
+
+        for entry in physicalProgress.entries {
+            if !entryIDs.insert(entry.id).inserted {
+                add(
+                    .incompatible,
+                    .duplicatePhysicalProgressEntryID,
+                    "El UUID de registro diario \(entry.id.uuidString) aparece más de una vez en la copia."
+                )
+            }
+            if !dayKeys.insert(entry.dayKey).inserted {
+                add(
+                    .incompatible,
+                    .duplicatePhysicalProgressDay,
+                    "El día \(entry.dayKey) aparece en más de un registro de Evolución Física. No se puede elegir uno de forma segura."
+                )
+            }
+            if PhysicalProgressDay(key: entry.dayKey) == nil {
+                add(
+                    .incompatible,
+                    .invalidPhysicalProgressDay,
+                    "La copia contiene un registro con un día inválido (\(entry.dayKey))."
+                )
+            }
+            if !isValidMeasurements(entry.measurements.measurements) {
+                add(
+                    .incompatible,
+                    .invalidPhysicalProgressMeasurements,
+                    "El registro del día \(entry.dayKey) contiene medidas no válidas. Deben ser números finitos no negativos."
+                )
+            }
+
+            totalPhotos += entry.photos.count
+            guard totalPhotos <= 50_000 else {
+                add(
+                    .incompatible,
+                    .invalidPhysicalProgressPhoto,
+                    "La copia contiene demasiadas fotografías de Evolución Física."
+                )
+                return issues
+            }
+
+            for photo in entry.photos {
+                if !photoIDs.insert(photo.id).inserted {
+                    add(
+                        .incompatible,
+                        .duplicatePhysicalProgressPhotoID,
+                        "El UUID de fotografía \(photo.id.uuidString) aparece más de una vez en la copia."
+                    )
+                }
+                if !isSafePhotoFileName(photo.fileName) {
+                    add(
+                        .corrupt,
+                        .invalidPhysicalProgressPhoto,
+                        "La copia contiene una fotografía con un nombre de archivo no seguro o con una extensión no admitida."
+                    )
+                    continue
+                }
+                if photo.categoryRaw.isEmpty {
+                    add(
+                        .incompatible,
+                        .invalidPhysicalProgressPhoto,
+                        "La copia contiene una fotografía sin categoría."
+                    )
+                }
+
+                guard physicalProgress.includesPhotos else {
+                    add(
+                        .incompatible,
+                        .physicalProgressPhotosNotIncluded,
+                        "La copia declara que no incluye fotografías, pero contiene metadatos de imagen. No se puede restaurar sin archivos."
+                    )
+                    continue
+                }
+
+                guard !photo.data.isEmpty, photo.byteCount == photo.data.count else {
+                    add(
+                        .corrupt,
+                        .invalidPhysicalProgressPhoto,
+                        "La copia contiene una fotografía sin datos completos o con un tamaño incoherente."
+                    )
+                    continue
+                }
+                guard photo.data.count <= maximumPhysicalProgressPhotoBytes else {
+                    add(
+                        .incompatible,
+                        .physicalProgressPhotoDataTooLarge,
+                        "Una fotografía de la copia supera el tamaño máximo admitido."
+                    )
+                    continue
+                }
+                totalPhotoBytes += photo.data.count
+                guard totalPhotoBytes <= maximumPhysicalProgressTotalPhotoBytes else {
+                    add(
+                        .incompatible,
+                        .physicalProgressPhotoDataTooLarge,
+                        "El conjunto de fotografías de la copia supera el tamaño máximo admitido."
+                    )
+                    return issues
+                }
+                guard photo.sha256.count == 64,
+                      photo.sha256.allSatisfy({ (character: Character) -> Bool in character.isHexDigit }) else {
+                    add(
+                        .corrupt,
+                        .physicalProgressPhotoHashMismatch,
+                        "Una fotografía de la copia no tiene un hash de integridad válido."
+                    )
+                    continue
+                }
+                if photo.sha256.lowercased() != sha256Hex(photo.data) {
+                    add(
+                        .corrupt,
+                        .physicalProgressPhotoHashMismatch,
+                        "El contenido de una fotografía no coincide con su hash de integridad."
+                    )
+                }
+                if !PhysicalProgressPhotoDataValidator.isDecodableImage(photo.data) {
+                    add(
+                        .corrupt,
+                        .invalidPhysicalProgressPhoto,
+                        "Una fotografía de la copia no se puede decodificar como imagen."
+                    )
+                }
+            }
+        }
+
+        if !physicalProgress.includesPhotos && !physicalProgress.entries.isEmpty {
+            add(
+                .warning,
+                .physicalProgressPhotosNotIncluded,
+                "Esta copia no incluye fotografías de Evolución Física. Al restaurarla, los días conservarán sus medidas y notas, pero no se crearán imágenes."
+            )
+        }
+
+        return issues
     }
 
     private static func decodePlanDays(_ data: Data) -> [AssistedWeekDayRecord]? {
@@ -1621,6 +2480,178 @@ enum BackupManager {
 
     // MARK: - Restauración
 
+    private struct PhysicalProgressRestorePreparation {
+        let entries: [PhysicalProgressEntryBackupDTO]
+        let newFileNameByPhotoID: [UUID: String]
+        let newFileNames: [String]
+        let oldFileNames: [String]
+        let importedPhotoCount: Int
+        let storage: PhysicalProgressPhotoStorageService?
+    }
+
+    /// Valida y escribe los archivos nuevos antes de tocar SwiftData. Los
+    /// archivos antiguos no se borran aquí: solo se anotan sus nombres para
+    /// retirarlos cuando la persistencia haya terminado correctamente.
+    private static func preparePhysicalProgressRestore(
+        physicalProgress: PhysicalProgressBackupDTO?,
+        context: ModelContext,
+        storage: PhysicalProgressPhotoStorageService?
+    ) throws -> PhysicalProgressRestorePreparation? {
+        guard let physicalProgress else { return nil }
+
+        // Los stores de prueba con un esquema anterior no registran las tablas
+        // físicas. Una sección vacía (por ejemplo, la copia automática de un
+        // store antiguo) no tiene nada que preparar; una sección con datos no
+        // se puede aplicar a ese esquema.
+        guard storesPhysicalProgressModel(in: context) else {
+            guard physicalProgress.entries.isEmpty else {
+                throw BackupError.physicalProgressRestoreFailed
+            }
+            return nil
+        }
+
+        let blocking: [BackupIssue] = validatePhysicalProgress(physicalProgress)
+            .filter { (issue: BackupIssue) -> Bool in issue.category.blocksImport }
+        if !blocking.isEmpty {
+            throw BackupError.validationFailed(BackupValidationReport(issues: blocking))
+        }
+
+        let currentEntries: [PhysicalProgressEntry]
+        do {
+            currentEntries = try PhysicalProgressService.entries(in: context)
+        } catch {
+            throw BackupError.physicalProgressReadFailed
+        }
+        let oldFileNames: [String] = Array(
+            Set(currentEntries.flatMap { (entry: PhysicalProgressEntry) -> [String] in
+                return entry.photos.map { (photo: PhysicalProgressPhoto) -> String in photo.fileName }
+            })
+        ).sorted()
+
+        let photos: [PhysicalProgressPhotoBackupDTO] = physicalProgress.entries.flatMap {
+            (entry: PhysicalProgressEntryBackupDTO) -> [PhysicalProgressPhotoBackupDTO] in
+            return entry.photos
+        }
+
+        if !physicalProgress.includesPhotos && !photos.isEmpty {
+            throw BackupError.physicalProgressRestoreFailed
+        }
+
+        let needsStorage: Bool = physicalProgress.includesPhotos || !oldFileNames.isEmpty
+        let resolvedStorage: PhysicalProgressPhotoStorageService?
+        if needsStorage {
+            resolvedStorage = try resolvePhotoStorage(storage)
+        } else {
+            resolvedStorage = storage
+        }
+
+        if physicalProgress.includesPhotos {
+            var totalBytes: Int = 0
+            for photo in photos {
+                guard photo.byteCount == photo.data.count else {
+                    throw BackupError.physicalProgressRestoreFailed
+                }
+                totalBytes += photo.data.count
+                guard totalBytes <= maximumPhysicalProgressTotalPhotoBytes else {
+                    throw BackupError.physicalProgressTooLarge
+                }
+                let validated: PhysicalProgressValidatedPhoto = try validatePhotoData(
+                    photo.data,
+                    fileName: photo.fileName
+                )
+                guard validated.sha256 == photo.sha256.lowercased() else {
+                    throw BackupError.physicalProgressRestoreFailed
+                }
+            }
+        }
+
+        var newFileNames: [String] = []
+        var newFileNameByPhotoID: [UUID: String] = [:]
+        if physicalProgress.includesPhotos {
+            guard let resolvedStorage else {
+                throw BackupError.physicalProgressStorageUnavailable
+            }
+            do {
+                for photo in photos {
+                    let fileExtension: String = (photo.fileName as NSString).pathExtension.lowercased()
+                    let fileName: String = try resolvedStorage.saveUncoordinated(
+                        data: photo.data,
+                        fileExtension: fileExtension
+                    )
+                    newFileNames.append(fileName)
+                    newFileNameByPhotoID[photo.id] = fileName
+                }
+            } catch {
+                removePreparedPhysicalProgressFiles(
+                    PhysicalProgressRestorePreparation(
+                        entries: physicalProgress.entries,
+                        newFileNameByPhotoID: newFileNameByPhotoID,
+                        newFileNames: newFileNames,
+                        oldFileNames: oldFileNames,
+                        importedPhotoCount: newFileNames.count,
+                        storage: resolvedStorage
+                    )
+                )
+                throw BackupError.physicalProgressRestoreFailed
+            }
+        }
+
+        return PhysicalProgressRestorePreparation(
+            entries: physicalProgress.entries,
+            newFileNameByPhotoID: newFileNameByPhotoID,
+            newFileNames: newFileNames,
+            oldFileNames: oldFileNames,
+            importedPhotoCount: newFileNames.count,
+            storage: resolvedStorage
+        )
+    }
+
+    private static func removePreparedPhysicalProgressFiles(
+        _ preparation: PhysicalProgressRestorePreparation?
+    ) {
+        guard let preparation, let storage = preparation.storage else { return }
+        for fileName in preparation.newFileNames {
+            do {
+                _ = try storage.removeIfPresentUncoordinated(fileName: fileName)
+            } catch {
+                print("[Backup] No se pudo retirar el archivo preparado «\(fileName)»: \(error)")
+            }
+        }
+    }
+
+    /// Retira los archivos antiguos que ya no referencia ninguna fotografía
+    /// restaurada. Se ejecuta **después** del guardado; un fallo aquí no invalida
+    /// la restauración, solo deja archivos huérfanos identificables.
+    private static func cleanupReplacedPhysicalProgressFiles(
+        _ preparation: PhysicalProgressRestorePreparation?,
+        context: ModelContext
+    ) -> [String] {
+        guard let preparation, !preparation.oldFileNames.isEmpty else { return [] }
+
+        let remaining: [PhysicalProgressPhoto]
+        do {
+            remaining = try context.fetch(FetchDescriptor<PhysicalProgressPhoto>())
+        } catch {
+            print("[Backup] No se pudieron comprobar las fotografías restauradas: \(error)")
+            return preparation.oldFileNames
+        }
+        let referenced: Set<String> = Set(remaining.map { (photo: PhysicalProgressPhoto) -> String in photo.fileName })
+        guard let storage = preparation.storage else {
+            return preparation.oldFileNames.filter { (name: String) -> Bool in !referenced.contains(name) }
+        }
+
+        var orphaned: [String] = []
+        for fileName in preparation.oldFileNames where !referenced.contains(fileName) {
+            do {
+                _ = try storage.removeIfPresentUncoordinated(fileName: fileName)
+            } catch {
+                print("[Backup] No se pudo retirar el archivo antiguo «\(fileName)»: \(error)")
+                orphaned.append(fileName)
+            }
+        }
+        return orphaned
+    }
+
     /// Reemplaza el contenido de la base de datos de forma atómica: no hay
     /// ningún `save()` intermedio entre el borrado y la reconstrucción, de modo
     /// que un fallo deshace todos los cambios pendientes con `rollback()` y deja
@@ -1628,6 +2659,7 @@ enum BackupManager {
     private static func applyBackup(
         _ plan: BackupImportPlan,
         context: ModelContext,
+        physicalProgress: PhysicalProgressRestorePreparation?,
         deleteLinks: LinkCleaner
     ) throws -> [UUID] {
         let wasAutosaveEnabled: Bool = context.autosaveEnabled
@@ -1641,6 +2673,7 @@ enum BackupManager {
             importedRoutineIDs = try replaceExistingData(
                 with: plan.backup,
                 context: context,
+                physicalProgress: physicalProgress,
                 deleteLinks: deleteLinks
             )
             try context.save()
@@ -1669,6 +2702,7 @@ enum BackupManager {
     private static func replaceExistingData(
         with backup: AppBackupData,
         context: ModelContext,
+        physicalProgress: PhysicalProgressRestorePreparation?,
         deleteLinks: LinkCleaner
     ) throws -> [UUID] {
         // `try?` para que una copia sobre una base sin el modelo de carpetas
@@ -1705,6 +2739,51 @@ enum BackupManager {
         let routines: [Routine] = try context.fetch(FetchDescriptor<Routine>())
         for routine in routines {
             context.delete(routine)
+        }
+
+        // Evolución Física solo se sustituye cuando la copia trae la sección.
+        // Los backups antiguos (sin sección) conservan los registros actuales.
+        // Las entidades y los archivos nuevos ya están preparados; los archivos
+        // antiguos se retiran después del guardado, nunca antes del rollback.
+        if let physicalProgress {
+            let currentEntries: [PhysicalProgressEntry] = try context.fetch(
+                FetchDescriptor<PhysicalProgressEntry>()
+            )
+            for entry in currentEntries {
+                context.delete(entry)
+            }
+
+            for entryDTO in physicalProgress.entries {
+                guard let day = PhysicalProgressDay(key: entryDTO.dayKey) else {
+                    throw BackupError.restoreFailed
+                }
+                let entry: PhysicalProgressEntry = PhysicalProgressEntry(
+                    id: entryDTO.id,
+                    day: day,
+                    createdAt: entryDTO.createdAt,
+                    updatedAt: entryDTO.updatedAt,
+                    notes: entryDTO.notes,
+                    measurements: entryDTO.measurements.measurements
+                )
+                context.insert(entry)
+
+                for photoDTO in entryDTO.photos {
+                    guard let fileName: String = physicalProgress.newFileNameByPhotoID[photoDTO.id] else {
+                        throw BackupError.restoreFailed
+                    }
+                    let photo: PhysicalProgressPhoto = PhysicalProgressPhoto(
+                        id: photoDTO.id,
+                        entry: entry,
+                        category: .free,
+                        fileName: fileName,
+                        addedAt: photoDTO.addedAt
+                    )
+                    // Se conserva el valor serializado, incluida una categoría
+                    // desconocida de una versión futura: no se aproxima a .free.
+                    photo.categoryRaw = photoDTO.categoryRaw
+                    context.insert(photo)
+                }
+            }
         }
 
         var exerciseLookup: ExerciseLookup = try ExerciseLookup(context: context)
@@ -2038,26 +3117,163 @@ enum BackupManager {
     /// Copias automáticas que se conservan en disco.
     private static let maximumSafetyCopies: Int = 3
 
-    /// Tamaño máximo aceptado para un archivo de importación (64 MB).
-    private static let maximumBackupBytes: Int = 64 * 1024 * 1024
+    /// Tamaño máximo aceptado para un archivo de importación. Las imágenes
+    /// viajan en Base64 dentro del JSON, así que el límite debe cubrir una
+    /// copia con fotografías. El límite por fotografía y el total evitan que un
+    /// archivo manipulado agote la memoria del dispositivo.
+    private static let maximumBackupBytes: Int = 512 * 1024 * 1024
+    private static let maximumPhysicalProgressPhotoBytes: Int = 64 * 1024 * 1024
+    private static let maximumPhysicalProgressTotalPhotoBytes: Int = 256 * 1024 * 1024
 
-    /// Guarda en disco un JSON con los datos actuales antes de sobrescribirlos.
-    /// Es lanzado desde `restoreBackup`, de modo que cada importación deja una
-    /// copia recuperable aunque sus datos originales se sustituyan.
-    static func saveSafetyCopy(context: ModelContext, directory overrideDirectory: URL? = nil) throws {
+    /// Guarda en disco un JSON **completo** con los datos actuales antes de
+    /// sobrescribirlos. Incluye siempre Evolución Física y todas sus
+    /// fotografías: no hay una variante ligera para esta copia.
+    ///
+    /// La copia se escribe de forma atómica, se vuelve a leer con el mismo
+    /// validador que usaría una importación normal y se comprueba que contiene
+    /// exactamente las entradas y fotografías que existían al iniciar la
+    /// operación. Solo entonces se conserva y se permite continuar. Si falla
+    /// cualquier paso, se retira el archivo incompleto y `restoreBackup` no
+    /// modifica SwiftData ni los archivos originales.
+    static func saveSafetyCopy(
+        context: ModelContext,
+        directory overrideDirectory: URL? = nil,
+        photoStorage: PhysicalProgressPhotoStorageService? = nil
+    ) throws {
+        try PhysicalProgressOperationCoordinator.shared.withExclusiveAccess {
+            try saveSafetyCopyUncoordinated(
+                context: context,
+                directory: overrideDirectory,
+                photoStorage: photoStorage
+            )
+        }
+    }
+
+    /// Variante interna para una restauración que ya posee el lease global. No
+    /// debe llamarse sin coordinación.
+    private static func saveSafetyCopyUncoordinated(
+        context: ModelContext,
+        directory overrideDirectory: URL? = nil,
+        photoStorage: PhysicalProgressPhotoStorageService? = nil
+    ) throws {
+        var writtenURL: URL? = nil
         do {
             let date: Date = Date()
-            let build: BackupBuild = try makeBackupData(context: context, exportDate: date)
-            let data: Data = try makeEncoder().encode(build.backup)
+            // Los stores de prueba pueden usar un esquema anterior que no
+            // registra las tablas de Evolución Física. En ese caso no hay
+            // fotografías que conservar; un fallo de lectura real del esquema
+            // actual sí se propaga.
+            let expectedEntries: [PhysicalProgressEntry]
+            if storesPhysicalProgressModel(in: context) {
+                expectedEntries = try PhysicalProgressService.entries(in: context)
+            } else {
+                expectedEntries = []
+            }
+            let expectedEntryIDs: Set<UUID> = Set(expectedEntries.map { (entry: PhysicalProgressEntry) -> UUID in
+                return entry.id
+            })
+            let expectedPhotoIDs: Set<UUID> = Set(expectedEntries.flatMap { (entry: PhysicalProgressEntry) -> [UUID] in
+                return entry.photos.map { (photo: PhysicalProgressPhoto) -> UUID in photo.id }
+            })
+
+            let result: BackupExportResult
+            if expectedEntries.isEmpty {
+                // Aunque no haya registros, la copia automática declara de forma
+                // explícita que el estado físico se ha inspeccionado y que no
+                // contiene fotografías. Así nunca se confunde con un backup
+                // antiguo que no sabía nada de Evolución Física.
+                let build: BackupBuild = try makeBackupData(context: context, exportDate: date)
+                var backup: AppBackupData = build.backup
+                backup.physicalProgress = PhysicalProgressBackupDTO(
+                    includesPhotos: true,
+                    entries: []
+                )
+                result = try encodeBackup(
+                    backup,
+                    issues: build.issues,
+                    includedPhotoCount: 0,
+                    includesPhysicalProgressPhotos: true,
+                    includedPhysicalProgressEntryCount: 0
+                )
+            } else {
+                result = try createBackupIncludingPhysicalProgressUncoordinated(
+                    context: context,
+                    includePhotos: true,
+                    storage: photoStorage
+                )
+            }
+
+            let data: Data = result.document.data
             let stamp: String = makeDateFormatter("yyyy-MM-dd_HH-mm-ss-SSS").string(from: date)
             let uniqueSuffix: String = String(UUID().uuidString.prefix(6))
             let fileName: String = "AppGym_PreImport_\(stamp)_\(uniqueSuffix).json"
 
             let directory: URL = try safetyCopyDirectoryURL(override: overrideDirectory)
-            try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
+            let fileURL: URL = directory.appendingPathComponent(fileName)
+            try data.write(to: fileURL, options: .atomic)
+            writtenURL = fileURL
 
+            try verifySafetyCopy(
+                at: fileURL,
+                context: context,
+                expectedEntryIDs: expectedEntryIDs,
+                expectedPhotoIDs: expectedPhotoIDs
+            )
             pruneSafetyCopies(in: directory)
         } catch {
+            if let writtenURL {
+                do {
+                    try FileManager.default.removeItem(at: writtenURL)
+                } catch {
+                    print("[Backup] No se pudo retirar la copia automática incompleta «\(writtenURL.lastPathComponent)»: \(error)")
+                }
+            }
+            throw BackupError.safetyCopyFailed
+        }
+    }
+
+    /// `true` si el contenedor registra las tablas de Evolución Física. Un
+    /// store de prueba de un esquema anterior no las tiene; en ese caso no hay
+    /// estado físico que conservar.
+    private static func storesPhysicalProgressModel(in context: ModelContext) -> Bool {
+        let name: String = String(describing: PhysicalProgressEntry.self)
+        let registered: [String] = Array(context.container.schema.entitiesByName.keys)
+        return registered.contains(name) || registered.contains { (candidate: String) -> Bool in
+            return candidate.hasSuffix("." + name)
+        }
+    }
+
+    /// Relee la copia recién escrita y comprueba que contiene exactamente el
+    /// estado físico que se pretendía conservar. La decodificación, los hashes,
+    /// los tamaños y las imágenes se validan con `prepareImport`, el mismo
+    /// camino que usará la recuperación posterior.
+    private static func verifySafetyCopy(
+        at url: URL,
+        context: ModelContext,
+        expectedEntryIDs: Set<UUID>,
+        expectedPhotoIDs: Set<UUID>
+    ) throws {
+        let plan: BackupImportPlan = try prepareImport(from: url, context: context)
+        guard plan.report.canImport,
+              let physical: PhysicalProgressBackupDTO = plan.backup.physicalProgress,
+              physical.includesPhotos,
+              physical.entries.count == expectedEntryIDs.count else {
+            throw BackupError.safetyCopyFailed
+        }
+
+        let writtenEntryIDs: Set<UUID> = Set(physical.entries.map { (entry: PhysicalProgressEntryBackupDTO) -> UUID in
+            return entry.id
+        })
+        let writtenPhotos: [PhysicalProgressPhotoBackupDTO] = physical.entries.flatMap {
+            (entry: PhysicalProgressEntryBackupDTO) -> [PhysicalProgressPhotoBackupDTO] in
+            return entry.photos
+        }
+        let writtenPhotoIDs: Set<UUID> = Set(writtenPhotos.map { (photo: PhysicalProgressPhotoBackupDTO) -> UUID in
+            return photo.id
+        })
+        guard writtenEntryIDs == expectedEntryIDs,
+              writtenPhotoIDs == expectedPhotoIDs,
+              writtenPhotos.count == expectedPhotoIDs.count else {
             throw BackupError.safetyCopyFailed
         }
     }

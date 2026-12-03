@@ -27,7 +27,7 @@ struct BackupImportStepView: View {
         ) {
             TacticalPanel(code: "BK.01", title: "Archivo de copia", contentPadding: 12.0) {
                 VStack(alignment: .leading, spacing: 10.0) {
-                    Text("El archivo incluye rutinas, ejercicios, sesiones de entrenamiento, pesos, series y ajustes del gimnasio. Al importarlo se sustituyen los datos actuales de la app y se guarda antes una copia automática de los que había.")
+                    Text("El archivo incluye rutinas, ejercicios, sesiones de entrenamiento, pesos, series y ajustes del gimnasio. Si se exportó con fotografías, también incluye la Evolución Física. Al importarlo se sustituyen los datos actuales de la app y se guarda antes una copia automática de los que había.")
                         .font(EndfieldFont.mono(9.0))
                         .foregroundStyle(EndfieldPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -62,7 +62,7 @@ struct BackupImportStepView: View {
                 showsFileImporter = true
             }
         } message: {
-            Text("Al importar un archivo se sobrescribirán las rutinas y las sesiones de entrenamiento actuales. Después podrás revisar los avisos antes de aplicarlo. ¿Quieres continuar?")
+            Text("Al importar un archivo se sobrescribirán las rutinas y las sesiones de entrenamiento actuales. Si la copia incluye Evolución Física, también se sustituirán sus registros y fotografías. Después podrás revisar los avisos antes de aplicarlo. ¿Quieres continuar?")
         }
         .fileImporter(
             isPresented: $showsFileImporter,
@@ -155,7 +155,7 @@ struct BackupImportStepView: View {
                         .foregroundStyle(EndfieldPalette.accentCyan)
                 }
 
-                Text("Se han restaurado las rutinas, las sesiones y los ajustes del archivo. El equipamiento y las pulsaciones muestran ahora los valores importados.")
+                Text("Se han restaurado las rutinas, las sesiones y los ajustes del archivo. Si la copia incluía Evolución Física, también se han restaurado sus registros y fotografías. El equipamiento y las pulsaciones muestran ahora los valores importados.")
                     .font(EndfieldFont.mono(9.0))
                     .foregroundStyle(EndfieldPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)

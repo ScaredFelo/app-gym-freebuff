@@ -10,12 +10,16 @@ struct PhysicalProgressEntryDetailView: View {
     let storage: PhysicalProgressPhotoStorageService?
     let onEdit: () -> Void
     let onChanged: () -> Void
+    let onDeleted: () -> Void
     let onClose: () -> Void
 
     @Environment(\.modelContext) private var modelContext
     @State private var showAddPhoto: Bool = false
     @State private var viewerSelection: PhysicalProgressPhotoSelection?
+    @State private var pendingReplacementSelection: PhysicalProgressPhotoSelection?
+    @State private var replacementSelection: PhysicalProgressPhotoSelection?
     @State private var photoPendingDeletion: PhysicalProgressPhoto?
+    @State private var showDeleteEntryConfirmation: Bool = false
     @State private var notice: PhysicalProgressNotice?
     @State private var photoRevision: Int = 0
     @State private var operationState: PhysicalProgressOperationState = PhysicalProgressOperationState()
@@ -52,6 +56,8 @@ struct PhysicalProgressEntryDetailView: View {
                 if !trimmedNote.isEmpty {
                     noteSection
                 }
+
+                deleteEntryButton
             }
             .padding(.horizontal, 16.0)
             .padding(.vertical, 10.0)
@@ -64,13 +70,34 @@ struct PhysicalProgressEntryDetailView: View {
             .presentationDetents([.medium, .large])
             .presentationBackground(EndfieldPalette.bgPrimary)
         }
-        .fullScreenCover(item: $viewerSelection) { (selection: PhysicalProgressPhotoSelection) in
+        .fullScreenCover(
+            item: $viewerSelection,
+            onDismiss: {
+                // La sustitución se presenta cuando el visor ya se ha cerrado:
+                // así no compiten una hoja y una portada a pantalla completa.
+                if let pending: PhysicalProgressPhotoSelection = pendingReplacementSelection {
+                    pendingReplacementSelection = nil
+                    replacementSelection = pending
+                }
+            }
+        ) { (selection: PhysicalProgressPhotoSelection) in
             PhysicalProgressPhotoViewer(
                 fileName: selection.photo.fileName,
                 storage: storage,
                 title: selection.photo.category?.title ?? "SIN CATEGORÍA",
-                subtitle: "\(PhysicalProgressDisplay.shortDate(day)) // REGISTRO DIARIO"
+                subtitle: "\(PhysicalProgressDisplay.shortDate(day)) // REGISTRO DIARIO",
+                onReplace: {
+                    pendingReplacementSelection = PhysicalProgressPhotoSelection(photo: selection.photo)
+                    viewerSelection = nil
+                }
             )
+        }
+        .sheet(item: $replacementSelection) { (selection: PhysicalProgressPhotoSelection) in
+            PhysicalProgressReplacePhotoSheet(category: selection.photo.category) { (data: Data, fileExtension: String) in
+                replace(selection.photo, data: data, fileExtension: fileExtension)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationBackground(EndfieldPalette.bgPrimary)
         }
         .confirmationDialog(
             "¿Eliminar fotografía?",
@@ -289,6 +316,41 @@ struct PhysicalProgressEntryDetailView: View {
         }
     }
 
+    // MARK: Eliminar el registro
+
+    private var deleteEntryButton: some View {
+        Button {
+            showDeleteEntryConfirmation = true
+        } label: {
+            HStack(spacing: 6.0) {
+                Image(systemName: "trash")
+                    .font(.system(size: 10.0, weight: .bold))
+                Text("ELIMINAR REGISTRO")
+            }
+        }
+        .buttonStyle(
+            EndfieldSecondaryButtonStyle(
+                fullWidth: true,
+                compact: true,
+                tint: EndfieldPalette.accentRed
+            )
+        )
+        .disabled(operationState.isBusy)
+        .opacity(operationState.isBusy ? 0.45 : 1.0)
+        .confirmationDialog(
+            "Eliminar registro",
+            isPresented: $showDeleteEntryConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Eliminar", role: .destructive) {
+                deleteEntry()
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Se eliminarán las fotografías, medidas y notas de este día. Esta acción no se puede deshacer.")
+        }
+    }
+
     // MARK: Datos derivados
 
     private var trimmedNote: String {
@@ -331,9 +393,7 @@ struct PhysicalProgressEntryDetailView: View {
 
     private func requestDeletion(_ photo: PhysicalProgressPhoto) {
         guard !operationState.isBusy else { return }
-        let isLastContent: Bool = entry.photos.count <= 1
-            && trimmedNote.isEmpty
-            && entry.measurements.isEmpty
+        let isLastContent: Bool = PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(entry)
         if isLastContent {
             notice = PhysicalProgressNotice(
                 title: "No se puede dejar el registro vacío",
@@ -381,6 +441,83 @@ struct PhysicalProgressEntryDetailView: View {
             } catch {
                 notice = PhysicalProgressNotice(
                     title: "No se pudo añadir la fotografía",
+                    message: PhysicalProgressViewModel.message(for: error)
+                )
+            }
+        }
+    }
+
+    private func replace(
+        _ photo: PhysicalProgressPhoto,
+        data: Data,
+        fileExtension: String
+    ) {
+        guard let storage else {
+            notice = PhysicalProgressNotice(
+                title: "Fotografías no disponibles",
+                message: PhysicalProgressEntryEditorError.storageUnavailable.localizedDescription
+            )
+            return
+        }
+
+        let photoID: UUID = photo.id
+        guard operationState.begin(.replacingPhoto(photoID)) else {
+            notice = PhysicalProgressNotice(
+                title: "Operación en curso",
+                message: PhysicalProgressEntryEditorError.operationInProgress.localizedDescription
+            )
+            return
+        }
+
+        Task { @MainActor in
+            defer { operationState.finish(.replacingPhoto(photoID)) }
+            do {
+                let replacement: PhysicalProgressPhotoReplacement = try await PhysicalProgressService.replacePhotoAsync(
+                    photo,
+                    data: data,
+                    fileExtension: fileExtension,
+                    storage: storage,
+                    in: modelContext
+                )
+                photoRevision += 1
+                onChanged()
+
+                if replacement.hasOrphanedFile {
+                    notice = PhysicalProgressNotice(
+                        title: "Fotografía sustituida",
+                        message: "La nueva imagen ya está guardada, pero el archivo anterior «\(replacement.previousFileName)» no se pudo retirar del almacenamiento privado."
+                    )
+                }
+            } catch {
+                notice = PhysicalProgressNotice(
+                    title: "No se pudo sustituir la fotografía",
+                    message: PhysicalProgressViewModel.message(for: error)
+                )
+            }
+        }
+    }
+
+    private func deleteEntry() {
+        guard operationState.begin(.deletingEntry) else {
+            notice = PhysicalProgressNotice(
+                title: "Operación en curso",
+                message: PhysicalProgressEntryEditorError.operationInProgress.localizedDescription
+            )
+            return
+        }
+
+        Task { @MainActor in
+            defer { operationState.finish(.deletingEntry) }
+            do {
+                _ = try await PhysicalProgressService.deleteEntryAsync(
+                    entry,
+                    storage: storage,
+                    in: modelContext
+                )
+                onDeleted()
+            } catch {
+                notice = PhysicalProgressNotice(
+                    title: "No se pudo eliminar el registro",
                     message: PhysicalProgressViewModel.message(for: error)
                 )
             }
@@ -437,6 +574,10 @@ struct PhysicalProgressEntryDetailView: View {
             return "AÑADIENDO FOTOGRAFÍA..."
         case .removingPhoto:
             return "ELIMINANDO FOTOGRAFÍA..."
+        case .replacingPhoto:
+            return "SUSTITUYENDO FOTOGRAFÍA..."
+        case .deletingEntry:
+            return "ELIMINANDO REGISTRO..."
         case .saving:
             return "GUARDANDO..."
         case .idle:
