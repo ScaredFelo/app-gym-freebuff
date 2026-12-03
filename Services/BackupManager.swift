@@ -723,10 +723,11 @@ enum BackupManager {
         guard snapshot.count <= 10_000 else {
             throw BackupError.physicalProgressTooLarge
         }
+        let referenceCount: Int = snapshot.reduce(0) { (partial: Int, entry: PhysicalProgressEntryExportSnapshot) -> Int in
+            return partial + entry.photoReferences.count
+        }
+
         if includePhotos {
-            let referenceCount: Int = snapshot.reduce(0) { (partial: Int, entry: PhysicalProgressEntryExportSnapshot) -> Int in
-                return partial + entry.photoReferences.count
-            }
             guard referenceCount <= 50_000 else {
                 throw BackupError.physicalProgressTooLarge
             }
@@ -852,10 +853,11 @@ enum BackupManager {
         guard snapshot.count <= 10_000 else {
             throw BackupError.physicalProgressTooLarge
         }
+        let referenceCount: Int = snapshot.reduce(0) { (partial: Int, entry: PhysicalProgressEntryExportSnapshot) -> Int in
+            return partial + entry.photoReferences.count
+        }
+
         if includePhotos {
-            let referenceCount: Int = snapshot.reduce(0) { (partial: Int, entry: PhysicalProgressEntryExportSnapshot) -> Int in
-                return partial + entry.photoReferences.count
-            }
             guard referenceCount <= 50_000 else {
                 throw BackupError.physicalProgressTooLarge
             }
