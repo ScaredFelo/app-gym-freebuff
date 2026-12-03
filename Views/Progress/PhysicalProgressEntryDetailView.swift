@@ -119,7 +119,7 @@ struct PhysicalProgressEntryDetailView: View {
                 photoPendingDeletion = nil
             }
         } message: {
-            Text("La fotografía se eliminará del registro diario. Esta acción no se puede deshacer.")
+            Text(photoDeletionMessage)
         }
         .alert(item: $notice) { (notice: PhysicalProgressNotice) in
             return Alert(
@@ -391,16 +391,18 @@ struct PhysicalProgressEntryDetailView: View {
 
     // MARK: Acciones
 
+    /// Texto de la confirmación de baja de una fotografía. Si la baja deja el
+    /// registro sin ningún contenido, el aviso lo dice: no hay ninguna
+    /// restricción, solo información de lo que se va a eliminar.
+    private var photoDeletionMessage: String {
+        guard PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(entry) else {
+            return "La fotografía se eliminará del registro diario. Esta acción no se puede deshacer."
+        }
+        return "La fotografía se eliminará del registro diario. Como el registro no tendrá más fotografías, medidas ni nota, también se eliminará el registro del día. Esta acción no se puede deshacer."
+    }
+
     private func requestDeletion(_ photo: PhysicalProgressPhoto) {
         guard !operationState.isBusy else { return }
-        let isLastContent: Bool = PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(entry)
-        if isLastContent {
-            notice = PhysicalProgressNotice(
-                title: "No se puede dejar el registro vacío",
-                message: "Añade una nota o una medida antes de eliminar la última fotografía."
-            )
-            return
-        }
         photoPendingDeletion = photo
     }
 
@@ -550,6 +552,15 @@ struct PhysicalProgressEntryDetailView: View {
                     in: modelContext,
                     storage: storage
                 )
+
+                // Si la baja dejó el registro sin contenido, el servicio lo
+                // eliminó en el mismo guardado: se cierra el detalle como
+                // cualquier otra baja completa.
+                guard removal.deletedEntryID == nil else {
+                    onDeleted()
+                    return
+                }
+
                 photoRevision += 1
                 onChanged()
 

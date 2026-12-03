@@ -15,7 +15,7 @@ enum PhysicalProgressEntryEditorError: Error, Equatable, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .emptyRecord:
-            return "El registro no puede guardarse vacío. Añade al menos una fotografía, una medida o una nota."
+            return "No se puede crear un registro vacío. Añade al menos una fotografía, una medida o una nota."
         case .storageUnavailable:
             return "El almacenamiento privado de fotografías no está disponible. Puedes seguir usando medidas y notas."
         case .emptyImage:
@@ -26,6 +26,18 @@ enum PhysicalProgressEntryEditorError: Error, Equatable, LocalizedError {
             return "Ya hay una operación de guardado o de fotografía en curso. Espera a que termine antes de iniciar otra."
         }
     }
+}
+
+// MARK: - Resultado del guardado
+
+/// Resultado de guardar el contenido editable del registro.
+///
+/// Un registro sin fotografías que se queda sin nota y sin medidas se elimina
+/// automáticamente; el editor necesita distinguir ese caso para no devolver una
+/// entidad que ya no existe.
+enum PhysicalProgressEntryEditorSaveResult {
+    case saved(PhysicalProgressEntry)
+    case deleted(dayKey: Int)
 }
 
 // MARK: - Editor de un registro diario
@@ -301,35 +313,25 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
         )
     }
 
-    /// `true` si borrar la última fotografía dejaría el registro **persistido**
-    /// sin ningún contenido. Se consulta el registro real y no el borrador: una
-    /// nota o medida todavía no guardada no impide crear un registro vacío al
-    /// eliminar la fotografía de forma inmediata. El prompt prohíbe el borrado
-    /// completo del registro, así que se pide guardar antes una nota o medida.
-    func deletingPhotoWouldLeaveEmptyRecord(_ photo: PhysicalProgressPhoto) -> Bool {
-        guard let entry = existingEntry else { return false }
-        let isLastPhoto: Bool = entry.photos.count <= 1
-        let storedNote: String = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        return isLastPhoto && storedNote.isEmpty && entry.measurements.isEmpty
-    }
-
     // MARK: Guardado
 
-    /// Guarda el contenido editado y devuelve el registro real.
+    /// Guarda el contenido editado y devuelve el registro real, o el aviso de
+    /// que se ha eliminado por quedarse vacío.
     ///
     /// En creación, elige entre `createEntry` y `createEntryWithPhotos`: el
     /// segundo escribe los archivos y los metadatos de forma compensada para
     /// que un fallo no deje un registro vacío. En edición, solo modifica nota y
     /// medidas; las fotografías se añaden y eliminan de inmediato con el
-    /// servicio.
+    /// servicio. Si al guardar el registro se queda sin fotografías, sin nota y
+    /// sin medidas, se elimina en el mismo guardado.
     @discardableResult
     func save(
         context: ModelContext,
         storage: PhysicalProgressPhotoStorageService?
-    ) async throws -> PhysicalProgressEntry {
-        // Crear un registro vacío sigue prohibido. En edición, dejar el
-        // registro sin contenido es una operación válida: el registro diario se
-        // conserva y solo se vacían sus campos.
+    ) async throws -> PhysicalProgressEntryEditorSaveResult {
+        // Crear un registro vacío no tiene sentido y sigue prohibido: el botón
+        // de guardado no se habilita sin contenido. En edición, vaciar el
+        // registro es una operación válida y termina en su eliminación segura.
         guard hasContent || !isCreating else {
             throw PhysicalProgressEntryEditorError.emptyRecord
         }
@@ -345,12 +347,13 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
         switch mode {
         case .create(let day):
             if pendingPhotos.isEmpty {
-                return try PhysicalProgressService.createEntry(
+                let created: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
                     for: day,
                     notes: trimmedNotes,
                     measurements: measurements,
                     in: context
                 )
+                return .saved(created)
             }
 
             guard let storage else {
@@ -365,7 +368,7 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
                 )
             }
 
-            return try await PhysicalProgressService.createEntryWithPhotosAsync(
+            let created: PhysicalProgressEntry = try await PhysicalProgressService.createEntryWithPhotosAsync(
                 for: day,
                 notes: trimmedNotes,
                 measurements: measurements,
@@ -373,17 +376,21 @@ final class PhysicalProgressEntryEditorViewModel: ObservableObject {
                 storage: storage,
                 in: context
             )
+            return .saved(created)
 
         case .edit(let entry):
             if entry.notes != trimmedNotes || entry.measurements != measurements {
-                try PhysicalProgressService.setNotesAndMeasurements(
+                let update: PhysicalProgressEntryUpdate = try PhysicalProgressService.saveNotesAndMeasurements(
                     trimmedNotes,
                     measurements: measurements,
                     on: entry,
                     in: context
                 )
+                if update.deletedBecauseEmpty {
+                    return .deleted(dayKey: update.dayKey)
+                }
             }
-            return entry
+            return .saved(entry)
         }
     }
 }

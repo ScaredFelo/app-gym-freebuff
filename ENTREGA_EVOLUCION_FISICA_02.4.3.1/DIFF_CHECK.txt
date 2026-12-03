@@ -1,5 +1,0 @@
-$ git diff --check
-exit=0
-
-$ git diff --check a964a60
-exit=0

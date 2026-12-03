@@ -65,6 +65,20 @@ final class PhysicalProgressUITests: XCTestCase {
         return false
     }
 
+    /// Desempaqueta un guardado que debe haber conservado el registro. Un
+    /// resultado de eliminación en estas pruebas sería un fallo del caso.
+    private func savedEntry(
+        from result: PhysicalProgressEntryEditorSaveResult,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> PhysicalProgressEntry {
+        guard case .saved(let entry) = result else {
+            XCTFail("Se esperaba un registro guardado, no eliminado", file: file, line: line)
+            throw PhysicalProgressEntryEditorError.missingEntry
+        }
+        return entry
+    }
+
     private func makeEntry(
         day: PhysicalProgressDay,
         notes: String = "",
@@ -506,7 +520,9 @@ final class PhysicalProgressUITests: XCTestCase {
         XCTAssertTrue(editor.hasContent)
         XCTAssertTrue(editor.canSave)
 
-        let entry: PhysicalProgressEntry = try await editor.save(context: context, storage: storage)
+        let entry: PhysicalProgressEntry = try savedEntry(
+            from: try await editor.save(context: context, storage: storage)
+        )
 
         XCTAssertEqual(entry.day, day)
         XCTAssertEqual(entry.photos.count, 1)
@@ -531,7 +547,7 @@ final class PhysicalProgressUITests: XCTestCase {
         XCTAssertTrue(try storage.storedFileNames().isEmpty)
     }
 
-    func testEditorProtectsTheLastPhotoWhenDraftContentIsNotPersisted() throws {
+    func testEditorTreatsAnUnpersistedDraftAsNoContentForTheRemovalRule() throws {
         let day: PhysicalProgressDay = try makeDay(2020, 3, 15)
         let now: Date = try noon(on: day)
         let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntryWithPhotos(
@@ -546,10 +562,11 @@ final class PhysicalProgressUITests: XCTestCase {
             mode: .edit(entry)
         )
 
-        // El borrador no se ha guardado: no debe contar como contenido que
-        // impida dejar el registro persistido vacío al borrar la última foto.
+        // El borrador no se ha guardado y no cuenta como contenido: eliminar la
+        // última fotografía dejará el registro vacío y la baja la eliminará.
         editor.setMeasurementValue("80,5", for: .weight)
-        XCTAssertTrue(editor.deletingPhotoWouldLeaveEmptyRecord(photo))
+        XCTAssertTrue(PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(entry))
+        XCTAssertNotNil(photo.entry)
     }
 
     func testEditorConvertsAnEmptyMeasurementFieldToNil() async throws {
@@ -559,7 +576,9 @@ final class PhysicalProgressUITests: XCTestCase {
         )
         editor.setMeasurementValue("82,5", for: .weight)
 
-        let entry: PhysicalProgressEntry = try await editor.save(context: context, storage: storage)
+        let entry: PhysicalProgressEntry = try savedEntry(
+            from: try await editor.save(context: context, storage: storage)
+        )
 
         XCTAssertEqual(entry.weightKg, 82.5)
         XCTAssertNil(entry.chestCm)
@@ -965,7 +984,9 @@ final class PhysicalProgressUITests: XCTestCase {
         XCTAssertFalse(editor.canClearMeasurements)
         XCTAssertTrue(editor.hasContent)
 
-        let saved: PhysicalProgressEntry = try await editor.save(context: context, storage: storage)
+        let saved: PhysicalProgressEntry = try savedEntry(
+            from: try await editor.save(context: context, storage: storage)
+        )
         XCTAssertTrue(saved.measurements.isEmpty)
         XCTAssertNil(saved.weightKg)
         XCTAssertNil(saved.waistCm)
@@ -1188,28 +1209,30 @@ final class PhysicalProgressUITests: XCTestCase {
         XCTAssertEqual(balanced[addedItem.id], 1)
     }
 
-    func testPhotoRemovalPolicyProtectsOnlyTheLastContentOfTheEntry() throws {
+    func testPhotoRemovalPolicyKeepsTheEntryWhileAnyContentRemains() throws {
         let day: PhysicalProgressDay = try makeDay(2020, 4, 10)
 
+        // La última fotografía de un registro sin nota ni medidas: la baja
+        // también elimina el registro vacío (nunca se bloquea).
         let onlyPhoto: PhysicalProgressEntry = PhysicalProgressEntry(
             day: day,
             photos: [PhysicalProgressPhoto(category: .free, fileName: "only.jpg")]
         )
-        XCTAssertTrue(PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(onlyPhoto))
+        XCTAssertTrue(PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(onlyPhoto))
 
         let withNote: PhysicalProgressEntry = PhysicalProgressEntry(
             day: day,
             notes: "Nota que conserva el registro",
             photos: [PhysicalProgressPhoto(category: .free, fileName: "with-note.jpg")]
         )
-        XCTAssertFalse(PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(withNote))
+        XCTAssertFalse(PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(withNote))
 
         let withMeasurement: PhysicalProgressEntry = PhysicalProgressEntry(
             day: day,
             measurements: PhysicalProgressMeasurements(weightKg: 80.0),
             photos: [PhysicalProgressPhoto(category: .free, fileName: "with-measure.jpg")]
         )
-        XCTAssertFalse(PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(withMeasurement))
+        XCTAssertFalse(PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(withMeasurement))
 
         let withAnotherPhoto: PhysicalProgressEntry = PhysicalProgressEntry(
             day: day,
@@ -1218,7 +1241,87 @@ final class PhysicalProgressUITests: XCTestCase {
                 PhysicalProgressPhoto(category: .frontal, fileName: "two.jpg")
             ]
         )
-        XCTAssertFalse(PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(withAnotherPhoto))
+        XCTAssertFalse(PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(withAnotherPhoto))
+
+        // Una nota o una lista de medidas vacía elegida a mano no cuentan como
+        // contenido; un valor ausente es `nil`, no cero.
+        let blankNote: PhysicalProgressEntry = PhysicalProgressEntry(
+            day: day,
+            notes: "   ",
+            photos: [PhysicalProgressPhoto(category: .free, fileName: "blank-note.jpg")]
+        )
+        XCTAssertTrue(PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(blankNote))
+    }
+
+    // MARK: - J. Eliminación de Evolución Física (02.4.4)
+
+    func testEditorDeletesTheEntryWhenItsLastPhotoIsRemoved() async throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 4, 11)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            now: now,
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try PhysicalProgressService.addPhoto(
+            data: payload(1),
+            category: .frontal,
+            to: entry,
+            storage: storage,
+            in: context
+        )
+        let entryID: UUID = entry.id
+        let fileName: String = photo.fileName
+        let editor: PhysicalProgressEntryEditorViewModel = PhysicalProgressEntryEditorViewModel(
+            mode: .edit(entry)
+        )
+
+        let removal: PhysicalProgressPhotoRemoval = try await editor.removePhoto(
+            photo,
+            storage: storage,
+            context: context
+        )
+
+        XCTAssertEqual(removal.deletedEntryID, entryID)
+        XCTAssertTrue(removal.deletedEmptyEntry)
+        XCTAssertTrue(removal.fileIsGone)
+        XCTAssertFalse(storage.fileExists(fileName: fileName))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressEntry>()), 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 0)
+        XCTAssertEqual(editor.operationState.current, .idle)
+
+        let reopened: ModelContext = ModelContext(container)
+        XCTAssertEqual(try reopened.fetchCount(FetchDescriptor<PhysicalProgressEntry>()), 0)
+    }
+
+    func testEditorReportsDeletionWhenTheLastMeasurementsAreCleared() async throws {
+        let day: PhysicalProgressDay = try makeDay(2020, 4, 12)
+        let now: Date = try noon(on: day)
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: day,
+            measurements: PhysicalProgressMeasurements(weightKg: 80.5, waistCm: 84.0),
+            now: now,
+            in: context
+        )
+        let editor: PhysicalProgressEntryEditorViewModel = PhysicalProgressEntryEditorViewModel(
+            mode: .edit(entry)
+        )
+
+        editor.clearAllMeasurements()
+        XCTAssertTrue(editor.canSave)
+
+        let result: PhysicalProgressEntryEditorSaveResult = try await editor.save(
+            context: context,
+            storage: storage
+        )
+        guard case .deleted(let dayKey) = result else {
+            XCTFail("Borrar todas las medidas de un día sin fotos ni nota debe eliminar el registro")
+            return
+        }
+
+        XCTAssertEqual(dayKey, day.key)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressEntry>()), 0)
+        XCTAssertEqual(editor.operationState.current, .idle)
     }
 
     func testMasonryMetricsKeepPortraitAndLandscapeProportions() {

@@ -77,6 +77,15 @@ struct PhysicalProgressDaySheet: View {
                         isEditing = false
                         onChanged()
                     },
+                    onEntryDeleted: {
+                        // Igual que el borrado completo desde el detalle: el
+                        // editor vació el registro y este ya no existe, así que
+                        // no se vuelve a construir nada para ese día.
+                        didDeleteEntry = true
+                        currentEntry = nil
+                        onChanged()
+                        dismiss()
+                    },
                     onChanged: onChanged,
                     onCancel: {
                         if currentEntry == nil {

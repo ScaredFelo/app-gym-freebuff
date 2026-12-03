@@ -102,10 +102,35 @@ struct PhysicalProgressPhotoRemoval: Equatable {
     let fileIsGone: Bool
     /// Detalle si el archivo no se pudo retirar; `nil` si no hubo incidencia.
     let fileRemovalFailure: String?
+    /// Identidad del registro diario eliminado en la misma operación porque se
+    /// quedó sin fotografías, sin nota y sin medidas. `nil` si el registro se
+    /// conserva (todavía tiene contenido).
+    var deletedEntryID: UUID? = nil
 
     var hasOrphanedFile: Bool {
         return !fileIsGone
     }
+
+    /// `true` si la baja de la fotografía eliminó también el registro diario.
+    var deletedEmptyEntry: Bool {
+        return deletedEntryID != nil
+    }
+}
+
+// MARK: - Resultado de guardar el contenido editable
+
+/// Resultado de guardar la nota y las medidas de un registro diario.
+///
+/// Un registro sin fotografías puede quedarse sin contenido al borrar sus
+/// últimas medidas. En ese caso se elimina en el mismo guardado y esta struct
+/// lo declara, para que el editor no siga presentando un registro que ya no
+/// existe.
+struct PhysicalProgressEntryUpdate: Equatable {
+    let entryID: UUID
+    let dayKey: Int
+    /// `true` si el registro se eliminó porque se quedó sin fotografías, sin
+    /// nota y sin medidas.
+    let deletedBecauseEmpty: Bool
 }
 
 // MARK: - Resultado de la sustitución de una fotografía
@@ -207,8 +232,11 @@ struct PhysicalProgressStorageAudit: Equatable {
 ///   la interfaz, y se comprueba antes de insertar o guardar nada. Si el día
 ///   actual no se puede resolver, también se rechaza
 ///   (`unableToDetermineCurrentDay`): la validación es fail-closed.
-/// - **Sin registros vacíos automáticos**: leer un día no crea nada. Un
-///   registro solo existe cuando el llamante lo pide explícitamente.
+/// - **Sin registros vacíos**: leer un día no crea nada. Un registro solo
+///   existe cuando el llamante lo pide explícitamente, y deja de existir cuando
+///   se queda sin fotografías, sin medidas y sin nota. `removePhoto` y
+///   `saveNotesAndMeasurements` eliminan ese registro vacío en el mismo
+///   guardado de la operación que lo vació.
 /// - **Las lecturas propagan el error**: un fallo de consulta lanza
 ///   `PhysicalProgressError.readFailed`; nunca se devuelve `[]` como si no
 ///   hubiera datos.
@@ -572,6 +600,9 @@ enum PhysicalProgressService {
 
     /// Guarda la nota personal del registro. Una cadena vacía borra la nota.
     ///
+    /// Es una escritura de bajo nivel: no elimina el registro si la nota era el
+    /// único contenido. Para eso existe `saveNotesAndMeasurements`.
+    ///
     /// - Throws: `saveFailed` si el guardado falla (se deshace el cambio).
     @discardableResult
     static func setNotes(
@@ -599,6 +630,10 @@ enum PhysicalProgressService {
     /// dejaría la nota modificada si el segundo fallase. Esta operación valida
     /// las medidas antes de tocar la entidad y deshace todo si el guardado no
     /// se completa.
+    ///
+    /// Es una escritura de bajo nivel: no decide sobre el registro vacío. Las
+    /// rutas que pueden vaciar un registro usan `saveNotesAndMeasurements`, que
+    /// lo elimina en el mismo guardado.
     @discardableResult
     static func setNotesAndMeasurements(
         _ notes: String,
@@ -623,6 +658,71 @@ enum PhysicalProgressService {
         }
     }
 
+    /// Guarda la nota y las medidas del registro y, si la operación lo deja sin
+    /// fotografías, sin nota y sin medidas, elimina el registro diario vacío en
+    /// el **mismo guardado**.
+    ///
+    /// Es la ruta del editor: borrar la última medida de un día que no tiene
+    /// fotografías ni nota no se bloquea, se completa eliminando el registro
+    /// vacío. No se retira ningún archivo porque este camino solo puede llegar a
+    /// la eliminación cuando el registro no tiene fotografías; las bajas con
+    /// archivos pasan por `removePhoto` o `deleteEntry`, que sí coordinan el
+    /// almacenamiento.
+    ///
+    /// - Throws: `invalidMeasurements` si alguna medida no es válida (no se
+    ///   modifica nada); `saveFailed` si SwiftData no guarda (se deshace todo,
+    ///   incluida la eliminación del registro vacío).
+    @discardableResult
+    static func saveNotesAndMeasurements(
+        _ notes: String,
+        measurements: PhysicalProgressMeasurements,
+        on entry: PhysicalProgressEntry,
+        now: Date = Date(),
+        in context: ModelContext,
+        save: SaveOperation = defaultSave
+    ) throws -> PhysicalProgressEntryUpdate {
+        return try withOperationAccess {
+            try validate(measurements)
+
+            let entryID: UUID = entry.id
+            let dayKey: Int = entry.dayKey
+
+            entry.notes = notes
+            entry.measurements = measurements
+
+            if entry.content.isEmpty {
+                // Un registro vacío no se conserva. La baja se decide con el
+                // contenido ya escrito y se guarda una sola vez: un fallo
+                // deshace también la eliminación.
+                context.delete(entry)
+
+                guard save(context, "eliminar el registro diario vacío de Evolución Física") else {
+                    context.rollback()
+                    throw PhysicalProgressError.saveFailed
+                }
+
+                return PhysicalProgressEntryUpdate(
+                    entryID: entryID,
+                    dayKey: dayKey,
+                    deletedBecauseEmpty: true
+                )
+            }
+
+            entry.updatedAt = now
+
+            guard save(context, "guardar la nota y las medidas del registro de Evolución Física") else {
+                context.rollback()
+                throw PhysicalProgressError.saveFailed
+            }
+
+            return PhysicalProgressEntryUpdate(
+                entryID: entryID,
+                dayKey: dayKey,
+                deletedBecauseEmpty: false
+            )
+        }
+    }
+
     // MARK: Medidas
 
     /// Guarda las medidas corporales del registro.
@@ -630,6 +730,9 @@ enum PhysicalProgressService {
     /// Los campos `nil` se guardan vacíos; nunca se convierten en cero. Un
     /// valor no finito o negativo se rechaza antes de tocar la entidad
     /// (`invalidMeasurements`) y el registro queda exactamente como estaba.
+    ///
+    /// Es una escritura de bajo nivel: no elimina el registro si las medidas lo
+    /// dejan vacío. Para eso existe `saveNotesAndMeasurements`.
     ///
     /// - Throws: `invalidMeasurements` o `saveFailed`.
     @discardableResult
@@ -772,14 +875,20 @@ enum PhysicalProgressService {
     ///    informa del archivo huérfano en el resultado; no se lanza un error que
     ///    pudiera interpretarse como «la fotografía sigue guardada».
     ///
+    /// Si `deleteEntryWhenEmpty` es `true` (el valor por defecto) y la
+    /// fotografía es la última de un registro sin nota ni medidas, el registro
+    /// diario se elimina **en el mismo guardado**: no se deja un registro vacío
+    /// y no hay un segundo guardado que pudiera fallar a medias.
+    ///
     /// - Throws: `saveFailed` si no se pudo eliminar el metadato. En ese caso no
-    ///   se ha modificado ni la fotografía ni el archivo.
+    ///   se ha modificado ni la fotografía, ni el archivo, ni el registro.
     @discardableResult
     static func removePhoto(
         _ photo: PhysicalProgressPhoto,
         now: Date = Date(),
         in context: ModelContext,
         storage: PhysicalProgressPhotoStorageService,
+        deleteEntryWhenEmpty: Bool = true,
         save: SaveOperation = defaultSave
     ) throws -> PhysicalProgressPhotoRemoval {
         return try withOperationAccess {
@@ -787,8 +896,21 @@ enum PhysicalProgressService {
             let fileName: String = photo.fileName
             let entry: PhysicalProgressEntry? = photo.entry
 
+            // La decisión se toma antes de borrar nada y con el contenido real
+            // del registro: un borrador sin guardar no cuenta como contenido.
+            let deletedEntryID: UUID? = removalDeletesEntry(
+                entry,
+                whenDeletingPhoto: deleteEntryWhenEmpty
+            )
+
             context.delete(photo)
-            entry?.updatedAt = now
+            if let deletedEntryID {
+                if let entry {
+                    context.delete(entry)
+                }
+            } else {
+                entry?.updatedAt = now
+            }
 
             guard save(context, "eliminar la fotografía de Evolución Física") else {
                 context.rollback()
@@ -815,7 +937,8 @@ enum PhysicalProgressService {
                 photoID: photoID,
                 fileName: fileName,
                 fileIsGone: fileIsGone,
-                fileRemovalFailure: failure
+                fileRemovalFailure: failure,
+                deletedEntryID: deletedEntryID
             )
         }
     }
@@ -823,7 +946,8 @@ enum PhysicalProgressService {
     /// Variante asíncrona de `removePhoto`. Primero elimina y guarda el
     /// metadato en `MainActor`; solo si el guardado ha terminado bien retira el
     /// archivo fuera del hilo principal. Así un fallo nunca deja una fila
-    /// apuntando a una imagen ya borrada.
+    /// apuntando a una imagen ya borrada. La eliminación del registro vacío,
+    /// cuando corresponde, forma parte del mismo guardado.
     @MainActor
     @discardableResult
     static func removePhotoAsync(
@@ -831,6 +955,7 @@ enum PhysicalProgressService {
         now: Date = Date(),
         in context: ModelContext,
         storage: PhysicalProgressPhotoStorageService,
+        deleteEntryWhenEmpty: Bool = true,
         save: SaveOperation = defaultSave
     ) async throws -> PhysicalProgressPhotoRemoval {
         return try await withOperationAccess {
@@ -838,8 +963,19 @@ enum PhysicalProgressService {
             let fileName: String = photo.fileName
             let entry: PhysicalProgressEntry? = photo.entry
 
+            let deletedEntryID: UUID? = removalDeletesEntry(
+                entry,
+                whenDeletingPhoto: deleteEntryWhenEmpty
+            )
+
             context.delete(photo)
-            entry?.updatedAt = now
+            if let deletedEntryID {
+                if let entry {
+                    context.delete(entry)
+                }
+            } else {
+                entry?.updatedAt = now
+            }
 
             guard save(context, "eliminar la fotografía de Evolución Física") else {
                 context.rollback()
@@ -869,9 +1005,26 @@ enum PhysicalProgressService {
                 photoID: photoID,
                 fileName: fileName,
                 fileIsGone: fileIsGone,
-                fileRemovalFailure: failure
+                fileRemovalFailure: failure,
+                deletedEntryID: deletedEntryID
             )
         }
+    }
+
+    /// Identidad del registro que debe eliminarse junto con la baja de una
+    /// fotografía, o `nil` si el registro se conserva.
+    ///
+    /// Solo se elimina cuando la fotografía es la última y el registro no tiene
+    /// nota ni medidas: si queda cualquier contenido, el registro diario se
+    /// mantiene. La comprobación usa el contenido persistido, no el borrador del
+    /// editor.
+    private static func removalDeletesEntry(
+        _ entry: PhysicalProgressEntry?,
+        whenDeletingPhoto isEnabled: Bool
+    ) -> UUID? {
+        guard isEnabled, let entry else { return nil }
+        guard entry.content.removingOnePhoto().isEmpty else { return nil }
+        return entry.id
     }
 
     // MARK: Sustitución de una fotografía

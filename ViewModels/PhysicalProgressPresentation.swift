@@ -510,16 +510,20 @@ enum PhysicalProgressGalleryNavigation {
     }
 }
 
-/// Política compartida por el detalle y el visor de la galería.
+/// Política compartida por el detalle, el editor y el visor de la galería.
 ///
-/// Una fotografía individual no puede dejar el registro completamente vacío:
-/// si es la última y no hay nota ni medidas, se rechaza. Para vaciar el día se
-/// usa la eliminación completa del registro. Es la misma regla de la fase 02.2,
-/// extraída para que ambos puntos de entrada no puedan divergir.
+/// Eliminar una fotografía **nunca se bloquea**, ni siquiera si es la última.
+/// Si esa baja deja el registro sin fotografías, sin nota y sin medidas, el
+/// servicio elimina también el registro diario vacío en el mismo guardado
+/// (`PhysicalProgressService.removePhoto…`). Las tres pantallas consultan esta
+/// regla solo para avisar en la confirmación de lo que se va a borrar; nunca
+/// para impedir la operación.
+///
+/// La regla usa el contenido persistido, así que una nota o medida todavía sin
+/// guardar no conserva un registro que en realidad quedaría vacío.
 enum PhysicalProgressPhotoRemovalPolicy {
-    static func wouldLeaveEntryEmpty(_ entry: PhysicalProgressEntry) -> Bool {
-        let hasNote: Bool = !entry.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return entry.photos.count <= 1 && !hasNote && entry.measurements.isEmpty
+    static func removingAPhotoDeletesEntry(_ entry: PhysicalProgressEntry) -> Bool {
+        return entry.content.removingOnePhoto().isEmpty
     }
 }
 

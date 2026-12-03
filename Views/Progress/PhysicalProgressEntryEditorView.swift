@@ -8,6 +8,10 @@ struct PhysicalProgressEntryEditorView: View {
     let mode: PhysicalProgressEntryEditorViewModel.Mode
     let storage: PhysicalProgressPhotoStorageService?
     let onSaved: (PhysicalProgressEntry) -> Void
+    /// El registro que se estaba editando se eliminó por quedarse sin
+    /// fotografías, sin medidas y sin nota. La hoja que lo presenta tiene que
+    /// cerrarse: ya no existe ninguna entidad que mostrar.
+    let onEntryDeleted: () -> Void
     let onChanged: () -> Void
     let onCancel: () -> Void
 
@@ -35,12 +39,14 @@ struct PhysicalProgressEntryEditorView: View {
         mode: PhysicalProgressEntryEditorViewModel.Mode,
         storage: PhysicalProgressPhotoStorageService?,
         onSaved: @escaping (PhysicalProgressEntry) -> Void,
+        onEntryDeleted: @escaping () -> Void,
         onChanged: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.mode = mode
         self.storage = storage
         self.onSaved = onSaved
+        self.onEntryDeleted = onEntryDeleted
         self.onChanged = onChanged
         self.onCancel = onCancel
         _viewModel = StateObject(wrappedValue: PhysicalProgressEntryEditorViewModel(mode: mode))
@@ -143,7 +149,7 @@ struct PhysicalProgressEntryEditorView: View {
                 deletionTarget = nil
             }
         } message: {
-            Text("La fotografía se eliminará. Esta acción no se puede deshacer.")
+            Text(photoDeletionMessage)
         }
         .alert(item: $notice) { (notice: PhysicalProgressNotice) in
             return Alert(
@@ -555,14 +561,20 @@ struct PhysicalProgressEntryEditorView: View {
         }
     }
 
-    private func requestExistingDeletion(_ photo: PhysicalProgressPhoto) {
-        if viewModel.deletingPhotoWouldLeaveEmptyRecord(photo) {
-            notice = PhysicalProgressNotice(
-                title: "No se puede dejar el registro vacío",
-                message: "Guarda una nota o una medida antes de eliminar la última fotografía; si no, el registro quedaría vacío."
-            )
-            return
+    /// Texto de la confirmación. Si la baja deja el registro sin ningún
+    /// contenido, se avisa de que también se eliminará el registro del día; la
+    /// operación nunca se bloquea.
+    private var photoDeletionMessage: String {
+        guard case .existing(let photo)? = deletionTarget,
+              let owner: PhysicalProgressEntry = photo.entry ?? viewModel.existingEntry,
+              PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(owner) else {
+            return "La fotografía se eliminará. Esta acción no se puede deshacer."
         }
+        return "La fotografía se eliminará. Como el registro no tendrá más fotografías, medidas ni nota, también se eliminará el registro del día. Esta acción no se puede deshacer."
+    }
+
+    private func requestExistingDeletion(_ photo: PhysicalProgressPhoto) {
+        guard !viewModel.operationState.isBusy else { return }
         deletionTarget = .existing(photo)
     }
 
@@ -579,6 +591,14 @@ struct PhysicalProgressEntryEditorView: View {
                         storage: storage,
                         context: modelContext
                     )
+
+                    // El servicio elimina el registro en el mismo guardado
+                    // cuando la baja lo deja sin contenido.
+                    guard removal.deletedEntryID == nil else {
+                        onEntryDeleted()
+                        return
+                    }
+
                     photoRevision += 1
                     onChanged()
 
@@ -604,11 +624,16 @@ struct PhysicalProgressEntryEditorView: View {
         guard !viewModel.operationState.isBusy else { return }
         Task { @MainActor in
             do {
-                let entry: PhysicalProgressEntry = try await viewModel.save(
+                let result: PhysicalProgressEntryEditorSaveResult = try await viewModel.save(
                     context: modelContext,
                     storage: storage
                 )
-                onSaved(entry)
+                switch result {
+                case .saved(let entry):
+                    onSaved(entry)
+                case .deleted:
+                    onEntryDeleted()
+                }
             } catch {
                 notice = PhysicalProgressNotice(
                     title: "No se pudo guardar el registro",

@@ -183,6 +183,55 @@ public struct PhysicalProgressMeasurements: Equatable, Sendable {
     }
 }
 
+// MARK: - Contenido del registro
+
+/// Contenido visible de un registro diario: nota, medidas y número de
+/// fotografías.
+///
+/// Es un tipo de valor para que la regla de «registro vacío» sea una sola y no
+/// dependa de la pantalla que la consulte. Un registro está vacío cuando no le
+/// queda ninguna fotografía, ninguna medida y ninguna nota; una medida ausente
+/// es `nil` y no cuenta como contenido.
+public struct PhysicalProgressEntryContent: Equatable, Sendable {
+    /// Nota tal como está guardada (puede ser solo espacios).
+    public let notes: String
+    /// Medidas guardadas; los campos ausentes son `nil`.
+    public let measurements: PhysicalProgressMeasurements
+    /// Número de fotografías del registro.
+    public let photoCount: Int
+
+    public init(
+        notes: String = "",
+        measurements: PhysicalProgressMeasurements = .empty,
+        photoCount: Int = 0
+    ) {
+        self.notes = notes
+        self.measurements = measurements
+        self.photoCount = photoCount
+    }
+
+    /// `true` si la nota tiene algún carácter que no sea espacio.
+    public var hasNote: Bool {
+        return !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// `true` si no queda ninguna fotografía, ninguna medida ni ninguna nota.
+    public var isEmpty: Bool {
+        return !hasNote && measurements.isEmpty && photoCount == 0
+    }
+
+    /// Contenido que resultaría de eliminar una de las fotografías. Nunca
+    /// cuenta menos de cero, así que una fotografía huérfana no inventa un
+    /// registro «negativo».
+    public func removingOnePhoto() -> PhysicalProgressEntryContent {
+        return PhysicalProgressEntryContent(
+            notes: notes,
+            measurements: measurements,
+            photoCount: max(0, photoCount - 1)
+        )
+    }
+}
+
 // MARK: - Registro diario
 
 /// Registro diario de Evolución Física: como máximo uno por día natural.
@@ -246,6 +295,18 @@ public final class PhysicalProgressEntry {
     /// borrar una fotografía no toca el registro ni a sus hermanas.
     @Relationship(deleteRule: .cascade, inverse: \PhysicalProgressPhoto.entry)
     public var photos: [PhysicalProgressPhoto] = []
+
+    /// Contenido del registro como tipo de valor. Lo usan el servicio y las
+    /// tres pantallas de Evolución Física para decidir si una baja deja el
+    /// registro vacío; no se persiste.
+    @Transient
+    public var content: PhysicalProgressEntryContent {
+        return PhysicalProgressEntryContent(
+            notes: notes,
+            measurements: measurements,
+            photoCount: photos.count
+        )
+    }
 
     public init(
         id: UUID = UUID(),

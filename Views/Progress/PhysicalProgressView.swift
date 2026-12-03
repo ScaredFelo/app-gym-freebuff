@@ -434,7 +434,7 @@ struct PhysicalProgressGalleryViewer: View {
             }
             Button("Cancelar", role: .cancel) {}
         } message: {
-            Text("La fotografía se eliminará del registro diario. Esta acción no se puede deshacer.")
+            Text(photoDeletionMessage)
         }
         .alert(item: $notice) { (notice: PhysicalProgressNotice) in
             return Alert(
@@ -445,10 +445,20 @@ struct PhysicalProgressGalleryViewer: View {
         }
     }
 
-    /// Elimina la fotografía visible con el mismo servicio de 02.2. Si es el
-    /// último contenido del día, se bloquea y se ofrece la eliminación completa
-    /// desde el detalle. Un archivo huérfano se registra, pero la fotografía ya
-    /// no se presenta como existente.
+    /// Texto de la confirmación. Si la baja deja el registro sin ningún
+    /// contenido, se avisa de que también se eliminará el registro del día.
+    private var photoDeletionMessage: String {
+        guard PhysicalProgressPhotoRemovalPolicy.removingAPhotoDeletesEntry(item.entry) else {
+            return "La fotografía se eliminará del registro diario. Esta acción no se puede deshacer."
+        }
+        return "La fotografía se eliminará del registro diario. Como el registro no tendrá más fotografías, medidas ni nota, también se eliminará el registro del día. Esta acción no se puede deshacer."
+    }
+
+    /// Elimina la fotografía visible con el servicio de Evolución Física. La
+    /// baja nunca se bloquea: si era la última del día y no quedan medidas ni
+    /// nota, el mismo guardado elimina también el registro vacío. Un archivo
+    /// huérfano se registra, pero la fotografía ya no se presenta como
+    /// existente.
     private func deletePhoto() {
         guard !item.entry.isDeleted else {
             notice = PhysicalProgressNotice(
@@ -463,14 +473,6 @@ struct PhysicalProgressGalleryViewer: View {
             notice = PhysicalProgressNotice(
                 title: "Fotografías no disponibles",
                 message: PhysicalProgressEntryEditorError.storageUnavailable.localizedDescription
-            )
-            return
-        }
-
-        guard !PhysicalProgressPhotoRemovalPolicy.wouldLeaveEntryEmpty(item.entry) else {
-            notice = PhysicalProgressNotice(
-                title: "No se puede dejar el registro vacío",
-                message: "Añade una nota o una medida antes de eliminar la última fotografía."
             )
             return
         }

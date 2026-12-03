@@ -569,6 +569,50 @@ final class PhysicalProgressOperationCoordinatorTests: XCTestCase {
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 0)
     }
 
+    func testRemovingTheLastContentPhotoCannotStartWhileExclusiveAccessIsHeld() throws {
+        let directory: URL = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let container: ModelContainer = try makeContainer()
+        let context: ModelContext = makeContext(container)
+        let storage: PhysicalProgressPhotoStorageService = try makeStorage(in: directory)
+        // Registro sin nota ni medidas: eliminar su única fotografía elimina
+        // también el registro vacío, así que toda la baja comparte un lease.
+        let entry: PhysicalProgressEntry = try PhysicalProgressService.createEntry(
+            for: try makeDay(day: 16),
+            now: Date(timeIntervalSince1970: 1_780_000_000),
+            in: context
+        )
+        let photo: PhysicalProgressPhoto = try addPhoto(
+            data: try makePhotoData(),
+            to: entry,
+            storage: storage
+        )
+        let fileName: String = photo.fileName
+        let lease: PhysicalProgressOperationCoordinator.Lease = try XCTUnwrap(
+            PhysicalProgressOperationCoordinator.shared.tryAcquire()
+        )
+
+        assertOperationInProgress(
+            try PhysicalProgressService.removePhoto(photo, in: context, storage: storage)
+        )
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressEntry>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 1)
+        XCTAssertTrue(storage.fileExists(fileName: fileName))
+
+        PhysicalProgressOperationCoordinator.shared.release(lease)
+        let removal: PhysicalProgressPhotoRemoval = try PhysicalProgressService.removePhoto(
+            photo,
+            in: context,
+            storage: storage
+        )
+        XCTAssertEqual(removal.deletedEntryID, entry.id)
+        XCTAssertTrue(removal.fileIsGone)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressEntry>()), 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<PhysicalProgressPhoto>()), 0)
+        XCTAssertFalse(storage.fileExists(fileName: fileName))
+    }
+
     func testDeleteEntryCannotStartWhileExclusiveAccessIsHeld() throws {
         let directory: URL = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
